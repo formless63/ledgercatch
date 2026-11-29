@@ -23,6 +23,7 @@ import { ledgerKeys, useBootstrap } from "#/features/ledger/hooks";
 import { getOrder } from "#/features/ledger/ledger.functions";
 import { cn } from "#/lib/utils";
 import { DocumentsPanel } from "./documents";
+import { RefreshDetailsButton } from "./refresh-details-button";
 import {
 	AllocationSection,
 	ItemsTable,
@@ -126,7 +127,8 @@ export function OrderInspector({
 						currency={order.currency}
 						className="text-lg font-semibold"
 					/>
-					<div className="mt-0.5">
+					<div className="mt-0.5 flex flex-wrap items-center justify-end gap-2">
+						<RefreshDetailsButton order={order} />
 						<Link
 							to="/app/orders/$orderId"
 							params={{ orderId: order.id }}

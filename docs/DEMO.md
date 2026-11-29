@@ -8,6 +8,8 @@ The local inbox has no relay. Worker polling/digest/tracking/FX schedules are di
 
 Sign in normally as `demo@example.test`; read the magic link at http://127.0.0.1:58025. `bookkeeper@example.test` has a synthetic read-only share for Juniper Studio. `other@example.test` is a separate owner.
 
+With the demo running, `bun run test:demo-ui` exercises Shift-click ranges, inbox text/entity/store/invoice filters, selected-order entity/category assignment, mobile checkboxes and per-order detail-refresh requests. It signs in through Mailpit and creates temporary synthetic orders, verifies persistence and owner isolation, then removes its fixtures. It never fetches a real store page. The test refuses a non-demo database or application URL. Set optional `E2E_MAILPIT_URL` and `E2E_SCREENSHOT_DIR` in the ignored `.demo/env` for a different loopback mail UI port and screenshot output directory.
+
 For screenshots:
 
 ```sh

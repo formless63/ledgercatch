@@ -38,6 +38,7 @@ import type { OrderDetail } from "#/features/ledger/ledger.server";
 import { cn } from "#/lib/utils";
 import { DocumentsPanel } from "./documents";
 import { useOrderDetail } from "./inspector";
+import { RefreshDetailsButton } from "./refresh-details-button";
 import {
 	AllocationSection,
 	CapturesList,
@@ -220,6 +221,7 @@ function OrderDetailView({ detail }: { detail: OrderDetail }) {
 							className="text-xl font-semibold"
 						/>
 						<div className="flex flex-wrap justify-end gap-1">
+							<RefreshDetailsButton order={order} />
 							{order.reviewState === "inbox" ? (
 								<>
 									<Button variant="ghost" onClick={() => setReview("ignored")}>

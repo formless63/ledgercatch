@@ -15,6 +15,10 @@ The screenshots show fictional demonstration data in the running application.
 - Invoice Ninja expense exports and optional explicitly configured HTTP connections.
 - Owner-scoped REST/OpenAPI and MCP APIs, accountant sharing and background jobs.
 
+In the inbox, search item titles, merchants or order numbers and filter by entity, store or missing invoice. Click a checkbox, then Shift-click another to select a range; Shift-click a checked box to clear a range. **Select all shown** selects the current matches (up to 300). Assign an entity or category to the selection, or clear its category. Changing filters clears the selection. Range selection and category assignment also work in the Orders table.
+
+**Refresh details** on a supported order queues a fresh store-page capture through the browser extension, including retries of finished or failed fetches. Keep the extension connected and sign in to the store; work already queued or in progress is preserved. The action appears in the inbox inspector and full order detail when a supported store detail URL is available.
+
 ![Synthetic spending insights](docs/images/insights.png)
 
 ## Try the isolated demo

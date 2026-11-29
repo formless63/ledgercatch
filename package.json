@@ -54,6 +54,7 @@
     "demo:seed": "bun scripts/demo.ts seed",
     "demo:screenshots": "bun scripts/demo.ts screenshots",
     "test:demo": "bun scripts/demo.ts test",
+    "test:demo-ui": "bun scripts/demo.ts ui-test",
     "test:unit": "vitest run --exclude \"**/*.integration.test.ts\" --maxWorkers=2 --no-file-parallelism",
     "extension:package": "bun scripts/package-extension.ts",
     "build:runtime": "bun run build && bun scripts/bundle-runtime.ts"

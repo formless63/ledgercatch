@@ -62,6 +62,7 @@ import {
 	useHotkeys,
 	useOrderActions,
 } from "./shared";
+import { useOrderSelection } from "./use-order-selection";
 
 const routeApi = getRouteApi("/app/orders/");
 
@@ -127,8 +128,13 @@ export function OrdersPage() {
 	const search = routeApi.useSearch() as OrdersSearch;
 	const navigate = useNavigate({ from: "/app/orders/" });
 	const bootstrap = useBootstrap();
-	const { activeEntities, entityById, categoryById, paymentMethodById } =
-		bootstrap;
+	const {
+		activeEntities,
+		activeCategories,
+		entityById,
+		categoryById,
+		paymentMethodById,
+	} = bootstrap;
 	const { bulk, exportOrders } = useOrderActions();
 	const [manualOpen, setManualOpen] = useState(false);
 
@@ -175,7 +181,7 @@ export function OrdersPage() {
 	}, [q]);
 
 	/* selection + keyboard focus */
-	const [selected, setSelected] = useState<Set<string>>(() => new Set());
+	const { selected, setSelected, toggle } = useOrderSelection(rows);
 	const [cursor, setCursor] = useState(-1);
 	const selectedIds = rows
 		.filter((row) => selected.has(row.id))
@@ -188,13 +194,6 @@ export function OrdersPage() {
 		setCursor(-1);
 	}, [input]);
 
-	const toggle = (id: string) =>
-		setSelected((set) => {
-			const next = new Set(set);
-			if (next.has(id)) next.delete(id);
-			else next.add(id);
-			return next;
-		});
 	const open = (row: OrderListRow | undefined) => {
 		if (row)
 			void navigate({
@@ -534,6 +533,27 @@ export function OrdersPage() {
 						))}
 						<option value="none">Unassign</option>
 					</Select>
+					<Select
+						aria-label="Assign selected to category"
+						value=""
+						className="w-auto max-w-64"
+						onChange={(event) => {
+							const value = event.target.value;
+							if (value)
+								bulk.mutate({
+									ids: selectedIds,
+									categoryId: value === "none" ? null : value,
+								});
+						}}
+					>
+						<option value="">Assign category…</option>
+						{activeCategories.map((category) => (
+							<option key={category.id} value={category.id}>
+								{categoryLabel(category)}
+							</option>
+						))}
+						<option value="none">Clear category</option>
+					</Select>
 					<Button
 						onClick={() => {
 							bulk.mutate({ ids: selectedIds, reviewState: "filed" });
@@ -654,7 +674,7 @@ export function OrdersPage() {
 									row={row}
 									checked={selected.has(row.id)}
 									focused={index === cursor}
-									onToggle={() => toggle(row.id)}
+									onToggle={(range) => toggle(row.id, range)}
 									onOpen={() => open(row)}
 									entityById={entityById}
 								/>
@@ -757,7 +777,7 @@ function OrderTableRow({
 	row: OrderListRow;
 	checked: boolean;
 	focused: boolean;
-	onToggle: () => void;
+	onToggle: (range: boolean) => void;
 	onOpen: () => void;
 	entityById: Map<string, EntityRow>;
 }) {
@@ -778,7 +798,16 @@ function OrderTableRow({
 					type="checkbox"
 					aria-label={`Select order ${row.externalOrderId}`}
 					checked={checked}
-					onChange={onToggle}
+					onChange={(event) =>
+						onToggle(
+							"shiftKey" in event.nativeEvent &&
+								event.nativeEvent.shiftKey === true,
+						)
+					}
+					title="Shift-click to select a range"
+					onMouseDown={(event) => {
+						if (event.shiftKey) event.preventDefault();
+					}}
 					onClick={(event) => event.stopPropagation()}
 					className="size-3.5 align-middle accent-[var(--primary)]"
 				/>

@@ -8,6 +8,7 @@ import {
 	IconInbox,
 	IconPlugConnected,
 	IconPlus,
+	IconSearch,
 	IconUsersGroup,
 	IconX,
 } from "@tabler/icons-react";
@@ -15,12 +16,17 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { formatDate, formatRelative } from "#/components/app/format";
+import {
+	formatDate,
+	formatRelative,
+	storeLabel,
+} from "#/components/app/format";
 import {
 	Button,
 	EmptyState,
 	EntityChip,
 	EntityDot,
+	Input,
 	Kbd,
 	Money,
 	Select,
@@ -40,9 +46,11 @@ import {
 } from "#/features/ledger/ledger.functions";
 import type { OrderListRow } from "#/features/ledger/ledger.server";
 import { cn } from "#/lib/utils";
+import { STORE_IDS } from "#/shared/capture";
 import { OrderInspector } from "./inspector";
 import { ManualOrderDialog } from "./manual-order-dialog";
 import {
+	categoryLabel,
 	errorMessage,
 	nextReimbursable,
 	reimbursableLabel,
@@ -50,20 +58,51 @@ import {
 	useMediaQuery,
 	useOrderActions,
 } from "./shared";
+import { useOrderSelection } from "./use-order-selection";
 
 type Sort = "captured_desc" | "date_desc" | "total_desc";
 
 export function InboxPage() {
 	const navigate = useNavigate();
 	const bootstrap = useBootstrap();
-	const { activeEntities, entityById } = bootstrap;
+	const { activeEntities, activeCategories, entityById } = bootstrap;
 	const invalidate = useInvalidateLedger();
 	const { update, bulk } = useOrderActions();
 	const isWide = useMediaQuery("(min-width: 1024px)");
 	const [sort, setSort] = useState<Sort>("captured_desc");
+	const [q, setQ] = useState("");
+	const [search, setSearch] = useState("");
+	const [entityId, setEntityId] = useState("");
+	const [source, setSource] = useState("");
+	const [missingInvoice, setMissingInvoice] = useState(false);
 	const [manualOpen, setManualOpen] = useState(false);
 
-	const filters: OrderListInput = { view: "inbox", sort, limit: 300 };
+	useEffect(() => {
+		const timer = setTimeout(() => setSearch(q.trim()), 300);
+		return () => clearTimeout(timer);
+	}, [q]);
+	const filters: OrderListInput = useMemo(
+		() => ({
+			view: "inbox",
+			sort,
+			limit: 300,
+			q: search || undefined,
+			entityId: entityId || undefined,
+			source: STORE_IDS.find((store) => store === source),
+			missingInvoice: missingInvoice || undefined,
+		}),
+		[sort, search, entityId, source, missingInvoice],
+	);
+	const filterScope = JSON.stringify([q, entityId, source, missingInvoice]);
+	const filtering = q.trim() !== search;
+	const hasFilters = Boolean(q || entityId || source || missingInvoice);
+	const clearFilters = () => {
+		setQ("");
+		setSearch("");
+		setEntityId("");
+		setSource("");
+		setMissingInvoice(false);
+	};
 	const query = useQuery({
 		queryKey: ledgerKeys.orders(filters),
 		queryFn: () => listOrders({ data: filters }),
@@ -74,7 +113,11 @@ export function InboxPage() {
 
 	/* current row + multi-select */
 	const [currentId, setCurrentId] = useState<string | null>(null);
-	const [selected, setSelected] = useState<Set<string>>(() => new Set());
+	const {
+		selected,
+		setSelected,
+		toggle: toggleSelected,
+	} = useOrderSelection(rows, filterScope);
 	const lastIndex = useRef(0);
 	const currentIndex = rows.findIndex((row) => row.id === currentId);
 	if (currentIndex >= 0) lastIndex.current = currentIndex;
@@ -104,9 +147,9 @@ export function InboxPage() {
 			?.scrollIntoView({ block: "nearest" });
 	}, [currentId]);
 
-	// Drop selections that left the inbox.
-	const visibleIds = useMemo(() => new Set(rows.map((row) => row.id)), [rows]);
-	const selectedIds = [...selected].filter((id) => visibleIds.has(id));
+	const selectedIds = rows
+		.filter((row) => selected.has(row.id))
+		.map((row) => row.id);
 
 	const rules = useMutation({
 		mutationFn: () => runRulesOnInbox(),
@@ -167,20 +210,13 @@ export function InboxPage() {
 
 	const bulkUpdate = (changes: {
 		entityId?: string | null;
+		categoryId?: string | null;
 		reviewState?: "filed" | "ignored";
 	}) => {
 		if (selectedIds.length === 0) return;
 		bulk.mutate({ ids: selectedIds, ...changes });
 		if (changes.reviewState) setSelected(new Set());
 	};
-
-	const toggleSelected = (id: string) =>
-		setSelected((set) => {
-			const next = new Set(set);
-			if (next.has(id)) next.delete(id);
-			else next.add(id);
-			return next;
-		});
 
 	const openDetail = (row: OrderListRow | undefined) => {
 		if (row)
@@ -215,7 +251,10 @@ export function InboxPage() {
 		} else if (key === "i") {
 			setReview(current, "ignored");
 		} else if (key === "x") {
-			if (current) toggleSelected(current.id);
+			if (current && !filtering) toggleSelected(current.id);
+		} else if (key === "/") {
+			event.preventDefault();
+			document.getElementById("inbox-search")?.focus();
 		} else if (key === "o") {
 			openDetail(current);
 		} else if (key === "Escape") {
@@ -231,7 +270,11 @@ export function InboxPage() {
 			<header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
 				<h1 className="text-base font-semibold tracking-tight">Inbox</h1>
 				<span className="font-mono text-xs text-muted-foreground">
-					{query.isPending ? "…" : total}
+					{query.isPending
+						? "…"
+						: rows.length < total
+							? `${rows.length} of ${total}`
+							: total}
 				</span>
 				{query.isFetching && !query.isPending && (
 					<span
@@ -263,6 +306,70 @@ export function InboxPage() {
 					</Button>
 				</div>
 			</header>
+
+			<div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1.5">
+				<div className="relative min-w-40 max-w-sm flex-1">
+					<IconSearch className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+					<Input
+						id="inbox-search"
+						type="search"
+						aria-label="Search inbox"
+						placeholder="Search inbox…"
+						maxLength={200}
+						value={q}
+						onChange={(event) => setQ(event.target.value)}
+						className="w-full pl-7"
+					/>
+				</div>
+				<Select
+					aria-label="Filter inbox by entity"
+					value={entityId}
+					onChange={(event) => setEntityId(event.target.value)}
+					className="w-auto max-w-48"
+				>
+					<option value="">All entities</option>
+					<option value="unassigned">Unassigned</option>
+					{activeEntities.map((entity) => (
+						<option key={entity.id} value={entity.id}>
+							{entity.name}
+						</option>
+					))}
+				</Select>
+				<Select
+					aria-label="Filter inbox by store"
+					value={source}
+					onChange={(event) => setSource(event.target.value)}
+					className="w-auto"
+				>
+					<option value="">All stores</option>
+					{STORE_IDS.map((store) => (
+						<option key={store} value={store}>
+							{storeLabel(store)}
+						</option>
+					))}
+				</Select>
+				<label className="inline-flex items-center gap-1.5 text-xs">
+					<input
+						type="checkbox"
+						checked={missingInvoice}
+						onChange={(event) => setMissingInvoice(event.target.checked)}
+						className="size-3.5 accent-[var(--primary)]"
+					/>
+					Missing invoice
+				</label>
+				{hasFilters && (
+					<Button variant="ghost" onClick={clearFilters}>
+						Clear filters
+					</Button>
+				)}
+				<Button
+					variant="ghost"
+					disabled={!rows.length || filtering}
+					onClick={() => setSelected(new Set(rows.map((row) => row.id)))}
+				>
+					Select all shown
+				</Button>
+			</div>
 
 			{noEntities && (
 				<div className="flex flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
@@ -301,6 +408,24 @@ export function InboxPage() {
 						))}
 						<option value="none">Unassign</option>
 					</Select>
+					<Select
+						aria-label="Assign selected to category"
+						value=""
+						className="w-auto max-w-64"
+						onChange={(event) => {
+							const value = event.target.value;
+							if (value)
+								bulkUpdate({ categoryId: value === "none" ? null : value });
+						}}
+					>
+						<option value="">Assign category…</option>
+						{activeCategories.map((category) => (
+							<option key={category.id} value={category.id}>
+								{categoryLabel(category)}
+							</option>
+						))}
+						<option value="none">Clear category</option>
+					</Select>
 					<Button onClick={() => bulkUpdate({ reviewState: "filed" })}>
 						<IconCheck />
 						File <Kbd>⇧E</Kbd>
@@ -308,12 +433,6 @@ export function InboxPage() {
 					<Button onClick={() => bulkUpdate({ reviewState: "ignored" })}>
 						<IconArchive />
 						Ignore
-					</Button>
-					<Button
-						variant="ghost"
-						onClick={() => setSelected(new Set(rows.map((row) => row.id)))}
-					>
-						Select all
 					</Button>
 					<Button
 						variant="ghost"
@@ -345,29 +464,40 @@ export function InboxPage() {
 						<div className="p-4">
 							<EmptyState
 								icon={<IconInbox className="size-6" />}
-								title="Inbox zero"
+								title={hasFilters ? "No matching inbox orders" : "Inbox zero"}
 								action={
-									<div className="flex flex-wrap justify-center gap-2">
-										<Button
-											onClick={() =>
-												void navigate({ to: "/app/settings/extension" })
-											}
-										>
-											<IconPlugConnected />
-											Install the extension
-										</Button>
-										<Button onClick={() => setManualOpen(true)}>
-											<IconPlus />
-											Add order manually
-										</Button>
-									</div>
+									hasFilters ? (
+										<Button onClick={clearFilters}>Clear filters</Button>
+									) : (
+										<div className="flex flex-wrap justify-center gap-2">
+											<Button
+												onClick={() =>
+													void navigate({ to: "/app/settings/extension" })
+												}
+											>
+												<IconPlugConnected />
+												Install the extension
+											</Button>
+											<Button onClick={() => setManualOpen(true)}>
+												<IconPlus />
+												Add order manually
+											</Button>
+										</div>
+									)
 								}
 							>
-								New captures land here automatically while you browse your order
-								history on Amazon, AliExpress, eBay, DigiKey and others.
-								{bootstrap.data?.lastCapture
-									? ` Last capture ${formatRelative(bootstrap.data.lastCapture.receivedAt)}.`
-									: " No captures received yet."}
+								{hasFilters ? (
+									"Try another search or clear the filters."
+								) : (
+									<>
+										New captures land here automatically while you browse your
+										order history on Amazon, AliExpress, eBay, DigiKey and
+										others.
+										{bootstrap.data?.lastCapture
+											? ` Last capture ${formatRelative(bootstrap.data.lastCapture.receivedAt)}.`
+											: " No captures received yet."}
+									</>
+								)}
 							</EmptyState>
 						</div>
 					) : (
@@ -378,10 +508,11 @@ export function InboxPage() {
 									row={row}
 									current={row.id === current?.id}
 									checked={selected.has(row.id)}
+									selectionDisabled={filtering}
 									entity={
 										row.entityId ? entityById.get(row.entityId) : undefined
 									}
-									onToggle={() => toggleSelected(row.id)}
+									onToggle={(range) => toggleSelected(row.id, range)}
 									onClick={() => {
 										if (isWide) setCurrentId(row.id);
 										else openDetail(row);
@@ -456,6 +587,8 @@ function KeyboardHints({ entities }: { entities: EntityRow[] }) {
 			<Hint keys={["e"]}>file</Hint>
 			<Hint keys={["i"]}>ignore</Hint>
 			<Hint keys={["x"]}>select</Hint>
+			<Hint keys={["⇧", "click"]}>range</Hint>
+			<Hint keys={["/"]}>search</Hint>
 			<Hint keys={["⇧E"]}>file selected</Hint>
 			<Hint keys={["o"]}>open</Hint>
 		</footer>
@@ -524,6 +657,7 @@ function InboxRow({
 	row,
 	current,
 	checked,
+	selectionDisabled,
 	entity,
 	onToggle,
 	onClick,
@@ -531,8 +665,9 @@ function InboxRow({
 	row: OrderListRow;
 	current: boolean;
 	checked: boolean;
+	selectionDisabled: boolean;
 	entity: Parameters<typeof EntityChip>[0]["entity"];
-	onToggle: () => void;
+	onToggle: (range: boolean) => void;
 	onClick: () => void;
 }) {
 	const split = new Set(row.allocations.map((a) => a.entityId)).size > 1;
@@ -541,7 +676,7 @@ function InboxRow({
 		<div
 			id={`inbox-row-${row.id}`}
 			role="option"
-			aria-selected={current}
+			aria-selected={checked}
 			tabIndex={-1}
 			onClick={onClick}
 			className={cn(
@@ -554,7 +689,17 @@ function InboxRow({
 				type="checkbox"
 				aria-label={`Select order ${row.externalOrderId}`}
 				checked={checked}
-				onChange={onToggle}
+				disabled={selectionDisabled}
+				onChange={(event) =>
+					onToggle(
+						"shiftKey" in event.nativeEvent &&
+							event.nativeEvent.shiftKey === true,
+					)
+				}
+				title="Shift-click to select a range"
+				onMouseDown={(event) => {
+					if (event.shiftKey) event.preventDefault();
+				}}
 				onClick={(event) => event.stopPropagation()}
 				className="mt-0.5 size-3.5 shrink-0 accent-[var(--primary)]"
 			/>

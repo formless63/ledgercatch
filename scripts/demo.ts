@@ -21,9 +21,10 @@ if(action==='setup'){run(['run','db:migrate']);run(['run','jobs:migrate']);run([
 else if(action==='seed')run(['scripts/demo-seed.ts']);
 else if(action==='restore')run(['scripts/rehearse-restore.ts']);
 else if(action==='test'){Object.assign(env,{TEST_DATABASE_URL:env.DATABASE_URL});run(['scripts/test-isolated.ts',...process.argv.slice(3)]);}
+else if(action==='ui-test'){Object.assign(env,{E2E_BASE_URL:env.APP_BASE_URL});run(['x','playwright','test','e2e/inbox.e2e.ts','--workers=1',...process.argv.slice(3)]);}
 else if(action==='screenshots')run(['scripts/demo-screenshots.ts']);
 else if(action==='start'){
  const children=[['run','dev','--port','4300'],['scripts/jobs-worker.ts'],['demo/provider.ts']].map(args=>spawn('bun',args,{env,stdio:'inherit',detached:true}));
  const stop=()=>{for(const c of children)if(c.pid)try{process.kill(-c.pid,'SIGTERM');}catch{}};process.on('SIGINT',stop);process.on('SIGTERM',stop);
  for(const c of children)c.on('exit',code=>{stop();process.exitCode=code??1;});
-}else if(action!=='setup')throw new Error('Use setup, seed, start or screenshots');
+}else if(action!=='setup')throw new Error('Use setup, seed, start, screenshots, test, ui-test or restore');
