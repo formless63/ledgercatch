@@ -15,7 +15,7 @@ import {
 	IconX,
 } from "@tabler/icons-react";
 import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query";
-import { getRouteApi, useNavigate } from "@tanstack/react-router";
+import { getRouteApi, useHydrated, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -69,6 +69,7 @@ const routeApi = getRouteApi("/app/orders/");
 export type OrdersSearch = {
 	q?: string;
 	entity?: string;
+	category?: string;
 	source?: string;
 	status?: string;
 	reimbursement?: string;
@@ -111,6 +112,10 @@ export function toListInput(search: OrdersSearch): OrderListInput {
 	return {
 		view: oneOf(ORDER_VIEWS, search.view) ?? "all",
 		entityId: entity,
+		categoryId:
+			search.category === "uncategorized" || UUID.test(search.category ?? "")
+				? search.category
+				: undefined,
 		source: oneOf(STORE_IDS, search.source),
 		status: oneOf(ORDER_STATUSES, search.status),
 		reimbursement: oneOf(REIMBURSEMENT_FILTERS, search.reimbursement),
@@ -125,6 +130,7 @@ export function toListInput(search: OrdersSearch): OrderListInput {
 }
 
 export function OrdersPage() {
+	const hydrated = useHydrated();
 	const search = routeApi.useSearch() as OrdersSearch;
 	const navigate = useNavigate({ from: "/app/orders/" });
 	const bootstrap = useBootstrap();
@@ -369,7 +375,11 @@ export function OrdersPage() {
 			</header>
 
 			{/* Filter bar */}
-			<div className="flex flex-wrap items-center gap-2 border-b border-border bg-card px-3 py-1.5">
+			<fieldset
+				disabled={!hydrated}
+				aria-label="Order filters"
+				className="flex flex-wrap items-center gap-2 border-b border-border bg-card px-3 py-1.5"
+			>
 				<div className="relative w-full sm:w-56">
 					<IconSearch className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
 					<Input
@@ -399,6 +409,23 @@ export function OrdersPage() {
 					{activeEntities.map((entity) => (
 						<option key={entity.id} value={entity.id}>
 							{entity.name}
+						</option>
+					))}
+				</Select>
+				<Select
+					aria-label="Filter orders by category"
+					value={input.categoryId ?? ""}
+					onChange={(event) =>
+						setSearch({ category: event.target.value || undefined })
+					}
+					className="w-auto max-w-48"
+				>
+					<option value="">All categories</option>
+					<option value="uncategorized">No category</option>
+					{(bootstrap.data?.categories ?? []).map((category) => (
+						<option key={category.id} value={category.id}>
+							{categoryLabel(category)}
+							{category.archivedAt ? " (archived)" : ""}
 						</option>
 					))}
 				</Select>
@@ -505,7 +532,7 @@ export function OrdersPage() {
 						Clear
 					</Button>
 				)}
-			</div>
+			</fieldset>
 
 			{selectedIds.length > 0 && (
 				<div className="flex flex-wrap items-center gap-2 border-b border-border bg-primary/5 px-3 py-1.5 text-xs">

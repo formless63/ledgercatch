@@ -38,6 +38,7 @@ import type { OrderDetail } from "#/features/ledger/ledger.server";
 import { cn } from "#/lib/utils";
 import { DocumentsPanel } from "./documents";
 import { useOrderDetail } from "./inspector";
+import { PaymentsSection } from "./payments-section";
 import { RefreshDetailsButton } from "./refresh-details-button";
 import {
 	AllocationSection,
@@ -274,6 +275,9 @@ function OrderDetailView({ detail }: { detail: OrderDetail }) {
 					</div>
 				</div>
 			</header>
+			<div className="px-3 pt-3 sm:px-4">
+				<PaymentsSection key={order.id} order={order} />
+			</div>
 
 			<div className="grid grid-cols-1 gap-3 p-3 sm:p-4 lg:grid-cols-[minmax(0,1fr)_340px]">
 				{/* Main column */}

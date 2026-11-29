@@ -23,6 +23,7 @@ import { ledgerKeys, useBootstrap } from "#/features/ledger/hooks";
 import { getOrder } from "#/features/ledger/ledger.functions";
 import { cn } from "#/lib/utils";
 import { DocumentsPanel } from "./documents";
+import { PaymentsSection } from "./payments-section";
 import { RefreshDetailsButton } from "./refresh-details-button";
 import {
 	AllocationSection,
@@ -140,6 +141,7 @@ export function OrderInspector({
 				</div>
 			</header>
 
+			<PaymentsSection key={order.id} order={order} />
 			{/* Quick actions */}
 			<section className="flex flex-col gap-2 rounded border border-border bg-card p-2">
 				<SectionLabel>Assign entity</SectionLabel>

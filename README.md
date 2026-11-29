@@ -19,6 +19,14 @@ In the inbox, search item titles, merchants or order numbers and filter by entit
 
 **Refresh details** on a supported order queues a fresh store-page capture through the browser extension, including retries of finished or failed fetches. Keep the extension connected and sign in to the store; work already queued or in progress is preserved. The action appears in the inbox inspector and full order detail when a supported store detail URL is available.
 
+In **Orders**, filter by a category or choose **No category** to resolve uncategorized purchases. The filter stays in the URL, combines with other filters, and applies to CSV exports. Assigning a category removes resolved orders from the No category results.
+
+For unused, unpaid seller drafts or cancelled purchases, select **Ignore** to remove them from the inbox while retaining the record. Filter the inbox by **Cancelled / closed** to review these together. Keep paid cancellations for refund tracking; a store's closed status does not by itself decide how to account for the purchase.
+
+The **Payments** panel in the inbox inspector and order detail records deposits, balance payments and other amounts already paid, with dates, methods and references. It shows recorded paid, remaining and overpaid amounts; void mistaken records to retain their history. No records means payment information is unknown, rather than unpaid. Entries are manual: status labels and totals never infer a payment, and recording one does not send money. These records do not change the order cost, reimbursement allocations or statement reconciliation; refunds remain separate.
+
+Different items can have different categories: use the per-item selectors in full order detail. A blank item category inherits the order category. The Orders category filter refers to the order category, rather than item overrides. Some entity-level allocation/reporting views use one category per entity; item overrides remain stored individually.
+
 ![Synthetic spending insights](docs/images/insights.png)
 
 ## Try the isolated demo

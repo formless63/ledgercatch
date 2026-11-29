@@ -368,6 +368,9 @@ function buyerItems(
 }
 
 function buyerStatus(text: string | undefined) {
+	// The stage identifies an order in progress, not an amount already paid.
+	if (text && /waiting for (?:remaining )?balance payment/i.test(text))
+		return "processing" as const;
 	if (text && /waiting for payment/i.test(text)) return "placed" as const;
 	if (
 		text &&
@@ -503,7 +506,7 @@ function parseHtml(input: ParserInput, html: string): ParseResult {
 
 export const alibabaParser: StoreParser = {
 	source: "alibaba",
-	version: 3,
+	version: 4,
 	parse(input) {
 		return safeParse("alibaba", () => {
 			const { payload } = input;

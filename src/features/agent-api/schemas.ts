@@ -66,6 +66,9 @@ export const orderListQuery = orderListInput.extend({
 	entityId: orderListInput.shape.entityId.describe(
 		"Entity id (matches primary entity or any allocation), or `unassigned`.",
 	),
+	categoryId: orderListInput.shape.categoryId.describe(
+		"Order category id, or `uncategorized` for orders without an assigned category.",
+	),
 	status: orderListInput.shape.status.describe(
 		"Order status: placed, processing, shipped, delivered, cancelled, returned, unknown.",
 	),

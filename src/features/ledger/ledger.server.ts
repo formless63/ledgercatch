@@ -232,6 +232,10 @@ export async function listOrdersForOwner(
 	const user = { id: ownerId };
 	const where: SQL[] = [eq(orders.ownerId, user.id)];
 	if (input.view !== "all") where.push(eq(orders.reviewState, input.view));
+	if (input.categoryId === "uncategorized")
+		where.push(isNull(orders.categoryId));
+	else if (input.categoryId)
+		where.push(eq(orders.categoryId, input.categoryId));
 	if (input.entityId === "unassigned") where.push(isNull(orders.entityId));
 	else if (input.entityId)
 		where.push(

@@ -13,7 +13,7 @@ import {
 	IconX,
 } from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useHydrated, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -61,8 +61,18 @@ import {
 import { useOrderSelection } from "./use-order-selection";
 
 type Sort = "captured_desc" | "date_desc" | "total_desc";
+const INBOX_STATUSES = [
+	"placed",
+	"processing",
+	"shipped",
+	"delivered",
+	"cancelled",
+	"returned",
+	"unknown",
+];
 
 export function InboxPage() {
+	const hydrated = useHydrated();
 	const navigate = useNavigate();
 	const bootstrap = useBootstrap();
 	const { activeEntities, activeCategories, entityById } = bootstrap;
@@ -74,6 +84,7 @@ export function InboxPage() {
 	const [search, setSearch] = useState("");
 	const [entityId, setEntityId] = useState("");
 	const [source, setSource] = useState("");
+	const [status, setStatus] = useState("");
 	const [missingInvoice, setMissingInvoice] = useState(false);
 	const [manualOpen, setManualOpen] = useState(false);
 
@@ -89,18 +100,28 @@ export function InboxPage() {
 			q: search || undefined,
 			entityId: entityId || undefined,
 			source: STORE_IDS.find((store) => store === source),
+			status: status || undefined,
 			missingInvoice: missingInvoice || undefined,
 		}),
-		[sort, search, entityId, source, missingInvoice],
+		[sort, search, entityId, source, status, missingInvoice],
 	);
-	const filterScope = JSON.stringify([q, entityId, source, missingInvoice]);
+	const filterScope = JSON.stringify([
+		q,
+		entityId,
+		source,
+		status,
+		missingInvoice,
+	]);
 	const filtering = q.trim() !== search;
-	const hasFilters = Boolean(q || entityId || source || missingInvoice);
+	const hasFilters = Boolean(
+		q || entityId || source || status || missingInvoice,
+	);
 	const clearFilters = () => {
 		setQ("");
 		setSearch("");
 		setEntityId("");
 		setSource("");
+		setStatus("");
 		setMissingInvoice(false);
 	};
 	const query = useQuery({
@@ -307,7 +328,11 @@ export function InboxPage() {
 				</div>
 			</header>
 
-			<div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1.5">
+			<fieldset
+				disabled={!hydrated}
+				aria-label="Inbox filters"
+				className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1.5"
+			>
 				<div className="relative min-w-40 max-w-sm flex-1">
 					<IconSearch className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
 					<Input
@@ -348,6 +373,19 @@ export function InboxPage() {
 						</option>
 					))}
 				</Select>
+				<Select
+					aria-label="Filter inbox by status"
+					value={status}
+					className="w-auto capitalize"
+					onChange={(event) => setStatus(event.target.value)}
+				>
+					<option value="">Any status</option>
+					{INBOX_STATUSES.map((value) => (
+						<option key={value} value={value}>
+							{value === "cancelled" ? "Cancelled / closed" : value}
+						</option>
+					))}
+				</Select>
 				<label className="inline-flex items-center gap-1.5 text-xs">
 					<input
 						type="checkbox"
@@ -369,7 +407,7 @@ export function InboxPage() {
 				>
 					Select all shown
 				</Button>
-			</div>
+			</fieldset>
 
 			{noEntities && (
 				<div className="flex flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
@@ -430,7 +468,10 @@ export function InboxPage() {
 						<IconCheck />
 						File <Kbd>⇧E</Kbd>
 					</Button>
-					<Button onClick={() => bulkUpdate({ reviewState: "ignored" })}>
+					<Button
+						title="Ignore unused or unpaid seller orders"
+						onClick={() => bulkUpdate({ reviewState: "ignored" })}
+					>
 						<IconArchive />
 						Ignore
 					</Button>

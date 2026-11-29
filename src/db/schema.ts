@@ -165,6 +165,7 @@ export {
 	importTemplates,
 	ingressSources,
 } from "../features/ingress/schema";
+export { orderPayments } from "../features/ledger/payments-schema";
 export {
 	allocations,
 	captures,

@@ -16,6 +16,7 @@ export const REIMBURSEMENT_FILTERS = [
 export const orderListInput = z.object({
 	view: z.enum(ORDER_VIEWS).default("all"),
 	entityId: id.or(z.literal("unassigned")).optional(),
+	categoryId: id.or(z.literal("uncategorized")).optional(),
 	source: z.enum(STORE_IDS).optional(),
 	status: z.string().max(20).optional(),
 	reimbursement: z.enum(REIMBURSEMENT_FILTERS).optional(),

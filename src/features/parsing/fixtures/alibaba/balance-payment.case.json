@@ -1,0 +1,6 @@
+{
+  "description": "A balance-payment stage is processing; neither deposit nor balance replaces the full order total.",
+  "input": {"kind": "html_snapshot", "pageType": "order_list", "pageUrl": "https://biz.alibaba.com/ta/buyorder/list.htm"},
+  "payload": {"file": "balance-payment.html"},
+  "expect": {"outcome": "orders", "orderCount": 1, "orders": [{"externalOrderId": "300000000000000001", "status": "processing", "statusText": "Waiting for remaining balance payment", "currency": "USD", "totalMinor": 100000}]}
+}

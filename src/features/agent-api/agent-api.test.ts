@@ -106,6 +106,13 @@ describe("agent API input validation", () => {
 		expect(orderListQuery.parse({}).limit).toBe(50);
 	});
 
+	it("accepts a category ID or uncategorized and rejects invalid category filters", () => {
+		for (const categoryId of [uuid, "uncategorized"])
+			expect(orderListQuery.parse({ categoryId }).categoryId).toBe(categoryId);
+		for (const categoryId of ["none", "invalid", "", null])
+			expect(orderListQuery.safeParse({ categoryId }).success).toBe(false);
+	});
+
 	it("validates structured orders", () => {
 		const parsed = createOrdersBody.parse({
 			orders: [

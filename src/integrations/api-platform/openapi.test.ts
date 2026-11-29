@@ -105,7 +105,14 @@ describe("API Platform OpenAPI document", () => {
 			in: string;
 		}>;
 		expect(listParams.map((p) => p.name)).toEqual(
-			expect.arrayContaining(["view", "entityId", "q", "limit", "offset"]),
+			expect.arrayContaining([
+				"view",
+				"entityId",
+				"categoryId",
+				"q",
+				"limit",
+				"offset",
+			]),
 		);
 		const orderParams = (paths["/api/v1/orders/{orderId}"]?.patch?.parameters ??
 			[]) as Array<{ name: string; in: string }>;

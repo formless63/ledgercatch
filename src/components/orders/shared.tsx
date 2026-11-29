@@ -111,12 +111,17 @@ async function patchCaches(
 		queryKey: ["ledger", "orders"],
 	})) {
 		if (!data?.orders) continue;
-		const filters = (key[2] ?? {}) as { view?: string };
+		const filters = (key[2] ?? {}) as { view?: string; categoryId?: string };
 		const view = filters.view ?? "all";
 		const leaves =
-			patch.reviewState !== undefined &&
-			view !== "all" &&
-			view !== patch.reviewState;
+			(patch.reviewState !== undefined &&
+				view !== "all" &&
+				view !== patch.reviewState) ||
+			(patch.categoryId !== undefined &&
+				filters.categoryId !== undefined &&
+				(filters.categoryId === "uncategorized"
+					? patch.categoryId !== null
+					: patch.categoryId !== filters.categoryId));
 		let removed = 0;
 		const next = data.orders.flatMap((row) => {
 			if (!idSet.has(row.id)) return [row];
@@ -409,7 +414,7 @@ export function PaymentSummary({
 			{method &&
 				(payer ? (
 					<>
-						<span className="text-muted-foreground">paid by</span>
+						<span className="text-muted-foreground">paying entity</span>
 						<EntityChip entity={payer} short />
 					</>
 				) : (

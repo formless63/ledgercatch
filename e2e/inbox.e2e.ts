@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import pg from "pg";
@@ -274,6 +274,64 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await expect(
 			page.getByRole("button", { name: "Refresh details", exact: true }),
 		).toBeVisible();
+		const summary = page.getByRole("region", {
+			name: "Recorded payment summary",
+		});
+		await expect(summary).toContainText("No payments recorded");
+		async function recordAmount(amount: string, type: "deposit" | "balance") {
+			await page
+				.getByRole("button", { name: "Record payment", exact: true })
+				.click();
+			const dialog = page.getByRole("dialog", { name: "Record payment" });
+			await dialog
+				.getByRole("textbox", { name: "Payment amount" })
+				.fill(amount);
+			await dialog
+				.getByRole("combobox", { name: "Payment type" })
+				.selectOption(type);
+			await dialog
+				.getByRole("button", { name: "Record payment", exact: true })
+				.click();
+			await expect(dialog).toHaveCount(0);
+		}
+		await recordAmount("60.00", "deposit");
+		await expect(summary).toContainText("Part paid");
+		await expect(summary).toContainText("$60.00");
+		await expect(summary).toContainText("$140.00");
+		await page.reload();
+		await expect(summary).toContainText("Part paid");
+		await recordAmount("140.00", "balance");
+		await expect(summary).toContainText("$200.00");
+		await expect(summary).toContainText("$0.00");
+		if (process.env.E2E_SCREENSHOT_DIR)
+			await page.screenshot({
+				path: join(process.env.E2E_SCREENSHOT_DIR, "order-payments.png"),
+				fullPage: true,
+			});
+		await page.getByRole("button", { name: /^Void balance payment/ }).click();
+		await page
+			.getByRole("button", { name: "Confirm void", exact: true })
+			.click();
+		await expect(summary).toContainText("Part paid");
+		await expect(page.getByText("Voided", { exact: true })).toBeVisible();
+		const itemCategory = page.getByRole("combobox", {
+			name: "Category for ESP32 module alpha",
+		});
+		await itemCategory.selectOption(equipment);
+		await expect
+			.poll(
+				async () =>
+					(
+						await pool.query(
+							"select category_id from order_items where order_id=$1",
+							[fixtureIds[0]],
+						)
+					).rows[0]?.category_id,
+			)
+			.toBe(equipment);
+		await expect(
+			page.getByRole("combobox", { name: "Category", exact: true }),
+		).toHaveValue(materials);
 
 		await page.goto("/app/orders");
 		await expect(boxes()).toHaveCount(27);
@@ -295,6 +353,89 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 			.nth(3)
 			.click({ modifiers: ["Shift"] });
 		await expect(checked()).toHaveCount(2);
+		await page
+			.getByRole("combobox", { name: "Filter orders by category" })
+			.selectOption("uncategorized");
+		await expect(boxes()).toHaveCount(1);
+		await expect(checked()).toHaveCount(0);
+		await page.reload();
+		await expect(
+			page.getByRole("combobox", { name: "Filter orders by category" }),
+		).toHaveValue("uncategorized");
+		await expect(boxes()).toHaveCount(1);
+		const downloadPromise = page.waitForEvent("download");
+		if (process.env.E2E_SCREENSHOT_DIR)
+			await page.screenshot({
+				path: join(process.env.E2E_SCREENSHOT_DIR, "orders-uncategorized.png"),
+				fullPage: true,
+			});
+		await page.getByRole("button", { name: "CSV", exact: true }).click();
+		const file = await (await downloadPromise).path();
+		if (!file) throw new Error("Missing filtered CSV");
+		const csv = readFileSync(file, "utf8");
+		expect(csv).toContain(`${stamp}2`);
+		expect(csv).not.toContain(`${stamp}0`);
+		expect(csv).not.toContain(`${stamp}3`);
+		await boxes().first().check();
+		await page
+			.getByRole("combobox", { name: "Assign selected to category" })
+			.selectOption(equipment);
+		await expect(boxes()).toHaveCount(0);
+		await page
+			.getByRole("combobox", { name: "Filter orders by category" })
+			.selectOption(materials);
+		await expect(boxes()).toHaveCount(10);
+		// Native controls must not accept changes before hydration attaches handlers.
+		await page.route("**/*", (route) =>
+			route.request().resourceType() === "script"
+				? route.abort()
+				: route.fallback(),
+		);
+		await page.goto(`/app/orders?category=${materials}&page=2&size=50`);
+		await expect(
+			page.getByRole("combobox", { name: "Filter orders by category" }),
+		).toBeDisabled();
+		await page.unroute("**/*");
+		await page.reload();
+		await expect(
+			page.getByRole("combobox", { name: "Color mode" }),
+		).toBeEnabled();
+		await expect(
+			page.getByRole("combobox", { name: "Filter orders by category" }),
+		).toHaveValue(materials);
+		await page
+			.getByRole("combobox", { name: "Filter orders by category" })
+			.selectOption("uncategorized");
+		await expect(page).not.toHaveURL(/page=2/);
+		await expect(
+			page.getByRole("combobox", { name: "Filter orders by category" }),
+		).toHaveValue("uncategorized");
+		await pool.query(
+			"update orders set status='cancelled',status_text='Order closed' where owner_id='demo-owner' and id=$1",
+			[fixtureIds[2]],
+		);
+		await page.goto("/app");
+		await page
+			.getByRole("combobox", { name: "Filter inbox by status" })
+			.selectOption("cancelled");
+		await expect(boxes()).toHaveCount(1);
+		await page.getByRole("button", { name: "Select all shown" }).click();
+		await page
+			.getByRole("button", { name: "Ignore", exact: true })
+			.first()
+			.click();
+		await expect(boxes()).toHaveCount(0);
+		await expect
+			.poll(
+				async () =>
+					(
+						await pool.query(
+							"select review_state from orders where owner_id='demo-owner' and id=$1",
+							[fixtureIds[2]],
+						)
+					).rows[0]?.review_state,
+			)
+			.toBe("ignored");
 		expect(errors).toEqual([]);
 	} finally {
 		await pool.query(
