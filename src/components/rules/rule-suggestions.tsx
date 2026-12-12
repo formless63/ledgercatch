@@ -1,31 +1,25 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { toast } from "sonner";
 import { Button, Panel } from "#/components/app/primitives";
 import { errorText } from "#/components/settings/ui";
-import { useBootstrap, useInvalidateLedger } from "#/features/ledger/hooks";
-import {
-	acceptRuleSuggestion,
-	listRuleSuggestions,
-} from "#/features/ledger/rule-suggestions.functions";
+import { useBootstrap } from "#/features/ledger/hooks";
+import { listRuleSuggestions } from "#/features/ledger/rule-suggestions.functions";
+import { condition, emptyDraft, type RuleDraft } from "./rule-utils";
 
-export function RuleSuggestions() {
+export function RuleSuggestions({
+	onDraft,
+	priority,
+}: {
+	onDraft: (draft: RuleDraft) => void;
+	priority: number;
+}) {
 	const { activeEntities } = useBootstrap();
-	const invalidate = useInvalidateLedger();
+
 	const query = useQuery({
 		queryKey: ["ledger", "rule-suggestions"],
 		queryFn: () => listRuleSuggestions(),
 	});
 	const [choices, setChoices] = useState<Record<string, string>>({});
-	const accept = useMutation({
-		mutationFn: (data: Parameters<typeof acceptRuleSuggestion>[0]["data"]) =>
-			acceptRuleSuggestion({ data }),
-		onSuccess: async (result) => {
-			toast.success(`Rule saved · ${result.changed} inbox orders updated`);
-			await invalidate();
-		},
-		onError: (error) => toast.error(errorText(error)),
-	});
 	if (query.isError)
 		return <p className="text-xs text-destructive">{errorText(query.error)}</p>;
 	if (!query.data?.length) return null;
@@ -38,7 +32,7 @@ export function RuleSuggestions() {
 	return (
 		<Panel title="Suggested entity rules" bodyClassName="p-0">
 			<p className="px-3 py-2 text-xs text-muted-foreground">
-				Choose an entity to save a rule and apply rules to your inbox.
+				Choose an entity to preview the rule before saving.
 			</p>
 			<ul className="divide-y divide-border">
 				{query.data.map((candidate) => {
@@ -75,16 +69,19 @@ export function RuleSuggestions() {
 								))}
 							</select>
 							<Button
-								disabled={!entityId || accept.isPending}
+								disabled={!entityId}
 								onClick={() =>
-									accept.mutate({
-										field: candidate.field,
-										value: candidate.value,
+									onDraft({
+										...emptyDraft(priority),
 										entityId,
+										name: candidate.value,
+										conditions: [
+											condition(candidate.field, candidate.value, "equals"),
+										],
 									})
 								}
 							>
-								Accept &amp; apply
+								Preview rule
 							</Button>
 						</li>
 					);

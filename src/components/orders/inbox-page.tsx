@@ -12,10 +12,9 @@ import {
 	IconUsersGroup,
 	IconX,
 } from "@tabler/icons-react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useHydrated, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { toast } from "sonner";
 import {
 	formatDate,
 	formatRelative,
@@ -33,30 +32,35 @@ import {
 	StoreMark,
 	Tag,
 } from "#/components/app/primitives";
+import { RuleEditor } from "#/components/rules/rule-editor";
+import {
+	condition,
+	emptyDraft,
+	type RuleDraft,
+} from "#/components/rules/rule-utils";
 import {
 	type EntityRow,
 	ledgerKeys,
 	useBootstrap,
-	useInvalidateLedger,
 } from "#/features/ledger/hooks";
 import type { OrderListInput } from "#/features/ledger/inputs";
-import {
-	listOrders,
-	runRulesOnInbox,
-} from "#/features/ledger/ledger.functions";
+import { REVIEW_LABELS, REVIEW_VIEWS } from "#/features/ledger/inputs";
+import { listOrders } from "#/features/ledger/ledger.functions";
 import type { OrderListRow } from "#/features/ledger/ledger.server";
+import { getReviewScope } from "#/features/ledger/review.functions";
+import type { ReviewChanges } from "#/features/ledger/review-input";
 import { cn } from "#/lib/utils";
 import { STORE_IDS } from "#/shared/capture";
 import { OrderInspector } from "./inspector";
 import { ManualOrderDialog } from "./manual-order-dialog";
+import { useReviewBatch } from "./review-batch";
 import {
 	categoryLabel,
 	errorMessage,
 	nextReimbursable,
-	reimbursableLabel,
+	paymentMethodLabel,
 	useHotkeys,
 	useMediaQuery,
-	useOrderActions,
 } from "./shared";
 import { useOrderSelection } from "./use-order-selection";
 
@@ -76,8 +80,9 @@ export function InboxPage() {
 	const navigate = useNavigate();
 	const bootstrap = useBootstrap();
 	const { activeEntities, activeCategories, entityById } = bootstrap;
-	const invalidate = useInvalidateLedger();
-	const { update, bulk } = useOrderActions();
+
+	const [exception, setException] = useState<OrderListInput["exception"]>();
+	const [draft, setDraft] = useState<RuleDraft | null>(null);
 	const isWide = useMediaQuery("(min-width: 1024px)");
 	const [sort, setSort] = useState<Sort>("captured_desc");
 	const [q, setQ] = useState("");
@@ -94,7 +99,8 @@ export function InboxPage() {
 	}, [q]);
 	const filters: OrderListInput = useMemo(
 		() => ({
-			view: "inbox",
+			view: exception === "allocation" ? "filed" : "inbox",
+			exception,
 			sort,
 			limit: 300,
 			q: search || undefined,
@@ -103,18 +109,19 @@ export function InboxPage() {
 			status: status || undefined,
 			missingInvoice: missingInvoice || undefined,
 		}),
-		[sort, search, entityId, source, status, missingInvoice],
+		[sort, search, entityId, source, status, missingInvoice, exception],
 	);
 	const filterScope = JSON.stringify([
 		q,
 		entityId,
 		source,
 		status,
+		exception,
 		missingInvoice,
 	]);
 	const filtering = q.trim() !== search;
 	const hasFilters = Boolean(
-		q || entityId || source || status || missingInvoice,
+		q || entityId || source || status || missingInvoice || exception,
 	);
 	const clearFilters = () => {
 		setQ("");
@@ -123,6 +130,7 @@ export function InboxPage() {
 		setSource("");
 		setStatus("");
 		setMissingInvoice(false);
+		setException(undefined);
 	};
 	const query = useQuery({
 		queryKey: ledgerKeys.orders(filters),
@@ -132,13 +140,28 @@ export function InboxPage() {
 	const rows = query.data?.orders ?? [];
 	const total = query.data?.total ?? 0;
 
+	const scope = useQuery({
+		queryKey: ["ledger", "review-scope", filters],
+		queryFn: () => getReviewScope({ data: filters }),
+		refetchInterval: 15000,
+	});
+	const ordersSearch = {
+		view: filters.view,
+		q: filters.q,
+		source: filters.source,
+		status: filters.status,
+		entity: filters.entityId,
+		sort: filters.sort,
+		missingInvoice: filters.missingInvoice,
+		exception,
+	};
 	/* current row + multi-select */
 	const [currentId, setCurrentId] = useState<string | null>(null);
 	const {
 		selected,
 		setSelected,
 		toggle: toggleSelected,
-	} = useOrderSelection(rows, filterScope);
+	} = useOrderSelection(rows, filterScope, scope.data?.rows);
 	const lastIndex = useRef(0);
 	const currentIndex = rows.findIndex((row) => row.id === currentId);
 	if (currentIndex >= 0) lastIndex.current = currentIndex;
@@ -168,22 +191,30 @@ export function InboxPage() {
 			?.scrollIntoView({ block: "nearest" });
 	}, [currentId]);
 
-	const selectedIds = rows
-		.filter((row) => selected.has(row.id))
-		.map((row) => row.id);
-
-	const rules = useMutation({
-		mutationFn: () => runRulesOnInbox(),
-		onSuccess: (result) =>
-			toast.success(
-				result.changed
-					? `Rules updated ${result.changed} order${result.changed === 1 ? "" : "s"}`
-					: "No rule changes",
-			),
-		onError: (error) => toast.error(errorMessage(error)),
-		onSettled: () => void invalidate(),
+	const selectedIds = [...selected];
+	const amounts = new Map<
+		string,
+		{ sum: number; count: number; missing: number }
+	>();
+	for (const row of scope.data?.rows ?? []) {
+		if (!selected.has(row.id)) continue;
+		const currency = row.currency ?? "Unknown";
+		const group = amounts.get(currency) ?? { sum: 0, count: 0, missing: 0 };
+		group.count++;
+		if (row.totalMinor === null) group.missing++;
+		else group.sum += row.totalMinor;
+		amounts.set(currency, group);
+	}
+	const batch = useReviewBatch((input) => {
+		if (input.mode === "manual" && input.changes.reviewState)
+			setSelected(new Set());
 	});
-
+	const selectedGroup = scope.data?.groups.find(
+		(g) =>
+			g.ids.length === selected.size && g.ids.every((id) => selected.has(id)),
+	);
+	const quick = (id: string, changes: ReviewChanges) =>
+		batch.start({ mode: "manual", ids: [id], filters, changes }, true);
 	/* actions */
 	const move = (delta: number) => {
 		if (rows.length === 0) return;
@@ -194,7 +225,7 @@ export function InboxPage() {
 
 	const assign = (row: OrderListRow | undefined, entityId: string | null) => {
 		if (!row || row.entityId === entityId) return;
-		update.mutate({ id: row.id, entityId });
+		quick(row.id, { entityId });
 	};
 
 	const cycleReimbursable = (
@@ -204,41 +235,19 @@ export function InboxPage() {
 		if (!row) return;
 		const next =
 			value === undefined ? nextReimbursable(row.reimbursableOverride) : value;
-		update.mutate({ id: row.id, reimbursableOverride: next });
-		toast(`Reimbursable: ${reimbursableLabel(next)}`, { duration: 1200 });
+		quick(row.id, { reimbursableOverride: next });
 	};
-
 	const setReview = (
 		row: OrderListRow | undefined,
 		reviewState: "filed" | "ignored",
 	) => {
 		if (!row) return;
-		if (reviewState === "filed" && !row.entityId)
-			toast.warning("Filed without an entity — it won't be allocated", {
-				duration: 2500,
-			});
-		update.mutate({ id: row.id, reviewState });
-		toast(
-			`${reviewState === "filed" ? "Filed" : "Ignored"} ${row.merchantName ?? row.externalOrderId}`,
-			{
-				action: {
-					label: "Undo",
-					onClick: () => update.mutate({ id: row.id, reviewState: "inbox" }),
-				},
-			},
-		);
+		quick(row.id, { reviewState });
 	};
-
-	const bulkUpdate = (changes: {
-		entityId?: string | null;
-		categoryId?: string | null;
-		reviewState?: "filed" | "ignored";
-	}) => {
-		if (selectedIds.length === 0) return;
-		bulk.mutate({ ids: selectedIds, ...changes });
-		if (changes.reviewState) setSelected(new Set());
+	const bulkUpdate = (changes: ReviewChanges) => {
+		if (selectedIds.length)
+			batch.start({ mode: "manual", ids: selectedIds, filters, changes });
 	};
-
 	const openDetail = (row: OrderListRow | undefined) => {
 		if (row)
 			void navigate({
@@ -289,6 +298,8 @@ export function InboxPage() {
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+				{batch.panel}
+				{batch.history}
 				<h1 className="text-base font-semibold tracking-tight">Inbox</h1>
 				<span className="font-mono text-xs text-muted-foreground">
 					{query.isPending
@@ -315,11 +326,11 @@ export function InboxPage() {
 						<option value="total_desc">Largest total</option>
 					</Select>
 					<Button
-						onClick={() => rules.mutate()}
-						disabled={rules.isPending || rows.length === 0}
+						onClick={() => batch.start({ mode: "rules" })}
+						disabled={batch.busy}
 					>
 						<IconAdjustmentsBolt />
-						{rules.isPending ? "Applying…" : "Apply rules to inbox"}
+						{batch.busy ? "Checking…" : "Preview inbox rules"}
 					</Button>
 					<Button variant="primary" onClick={() => setManualOpen(true)}>
 						<IconPlus />
@@ -407,8 +418,120 @@ export function InboxPage() {
 				>
 					Select all shown
 				</Button>
+				<Button
+					variant="ghost"
+					disabled={filtering || !scope.data?.rows.length}
+					onClick={() =>
+						setSelected(new Set(scope.data?.rows.map((row) => row.id)))
+					}
+				>
+					Select all matching ({scope.data?.rows.length ?? "…"})
+				</Button>
+				<Link
+					className="text-xs underline"
+					to="/app/orders"
+					search={ordersSearch}
+				>
+					Open in Orders
+				</Link>
 			</fieldset>
 
+			<div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1 text-xs">
+				<Select
+					aria-label="Review exceptions"
+					className="w-auto max-w-full"
+					value={exception ?? ""}
+					onChange={(e) => {
+						clearFilters();
+						setException(REVIEW_VIEWS.find((v) => v === e.target.value));
+					}}
+				>
+					<option value="">All inbox orders</option>
+					{REVIEW_VIEWS.map((v) => (
+						<option key={v} value={v}>
+							{REVIEW_LABELS[v][0]} ({scope.data?.counts?.[v] ?? "…"})
+						</option>
+					))}
+				</Select>
+				{exception && <span>{REVIEW_LABELS[exception][1]}</span>}
+				{scope.isError && <span role="alert">{errorMessage(scope.error)}</span>}
+				{scope.data?.groups.length ? (
+					<Select
+						aria-label="Select review group"
+						className="w-auto max-w-full sm:max-w-80"
+						value=""
+						disabled={filtering}
+						onChange={(e) => {
+							const group = scope.data?.groups[Number(e.target.value)];
+							if (group && e.target.value) setSelected(new Set(group.ids));
+						}}
+					>
+						<option value="">Group by store, merchant or item…</option>
+						{scope.data.groups.map((g, index) => (
+							<option
+								key={JSON.stringify([g.source, g.merchant, g.field, g.value])}
+								value={index}
+							>
+								{g.ids.length} · {g.label} · {g.exceptions} exceptions
+							</option>
+						))}
+					</Select>
+				) : null}
+				{selectedGroup && (
+					<span
+						className="max-w-lg truncate"
+						title={selectedGroup.samples.join(" · ")}
+					>
+						{selectedGroup.label} · {selectedGroup.exceptions} exceptions ·{" "}
+						{selectedGroup.samples.join(" · ")}
+					</span>
+				)}
+				{scope.data?.suggestions.length ? (
+					<Select
+						aria-label="Review suggested rule"
+						className="w-auto max-w-full sm:max-w-80"
+						value=""
+						onChange={(e) => {
+							const suggestion =
+								scope.data?.suggestions[Number(e.target.value)];
+							if (suggestion && e.target.value)
+								setDraft({
+									...emptyDraft(100),
+									name: suggestion.merchant,
+									entityId: suggestion.entityId,
+									conditions: [
+										condition("source", suggestion.source, "equals"),
+										condition("merchant", suggestion.merchant, "equals"),
+									],
+								});
+						}}
+					>
+						<option value="">Preview a rule from repeated decisions…</option>
+						{scope.data.suggestions.map((g, index) => (
+							<option key={g.source + g.merchant} value={index}>
+								{g.count} × {g.source} · {g.merchant} →{" "}
+								{entityById.get(g.entityId)?.name}
+							</option>
+						))}
+					</Select>
+				) : null}
+			</div>
+			{draft && (
+				<dialog
+					aria-label="Review suggested rule"
+					className="m-auto max-h-[90dvh] max-w-2xl overflow-auto rounded bg-background p-4 text-foreground backdrop:bg-black/40"
+					ref={(node) => {
+						if (node && !node.open) node.showModal();
+					}}
+					onCancel={() => setDraft(null)}
+				>
+					<RuleEditor
+						initial={draft}
+						onClose={() => setDraft(null)}
+						onSaved={() => setDraft(null)}
+					/>
+				</dialog>
+			)}
 			{noEntities && (
 				<div className="flex flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
 					<IconUsersGroup className="size-3.5" />
@@ -428,6 +551,16 @@ export function InboxPage() {
 					<span className="font-mono font-semibold">
 						{selectedIds.length} selected
 					</span>
+					{[...amounts].map(([currency, t]) => (
+						<span key={currency}>
+							{t.count} {currency} ·{" "}
+							<Money
+								minor={t.count === t.missing ? null : t.sum}
+								currency={currency === "Unknown" ? null : currency}
+							/>
+							{t.missing > 0 && ` + ${t.missing} unknown`}
+						</span>
+					))}
 					<Select
 						aria-label="Assign selected to entity"
 						value=""
@@ -463,6 +596,28 @@ export function InboxPage() {
 							</option>
 						))}
 						<option value="none">Clear category</option>
+					</Select>
+					<Select
+						aria-label="Assign selected funding method"
+						className="w-auto max-w-60"
+						value=""
+						onChange={(e) => {
+							if (e.target.value)
+								bulkUpdate({
+									paymentMethodId:
+										e.target.value === "none" ? null : e.target.value,
+								});
+						}}
+					>
+						<option value="">Funding method…</option>
+						{bootstrap.data?.paymentMethods
+							.filter((p) => !p.archivedAt)
+							.map((p) => (
+								<option key={p.id} value={p.id}>
+									{paymentMethodLabel(p)}
+								</option>
+							))}
+						<option value="none">Clear method</option>
 					</Select>
 					<Button onClick={() => bulkUpdate({ reviewState: "filed" })}>
 						<IconCheck />
@@ -565,7 +720,7 @@ export function InboxPage() {
 									Showing {rows.length} of {total}.{" "}
 									<Link
 										to="/app/orders"
-										search={{ view: "inbox" }}
+										search={ordersSearch}
 										className="underline underline-offset-2"
 									>
 										See all in Orders

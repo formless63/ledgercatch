@@ -8,6 +8,7 @@ import { OrdersPage } from "#/components/orders/orders-page";
  * links here with `q` and `entity`.
  */
 export const ordersSearchSchema = z.object({
+	exception: z.string().optional(),
 	q: z.string().optional(),
 	entity: z.string().optional(),
 	category: z.string().optional(),
