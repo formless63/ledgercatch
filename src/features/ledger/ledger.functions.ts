@@ -107,9 +107,6 @@ export const deleteRule = createServerFn({ method: "POST" })
 export const dryRunRule = createServerFn({ method: "POST" })
 	.validator(ruleInput)
 	.handler(async ({ data }) => (await ledger()).dryRunRule(data));
-export const runRulesOnInbox = createServerFn({ method: "POST" }).handler(
-	async () => (await ledger()).runRulesOnInbox(),
-);
 
 /* captures */
 export const listCaptures = createServerFn({ method: "POST" })

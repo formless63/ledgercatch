@@ -15,7 +15,38 @@ export const REIMBURSEMENT_FILTERS = [
 	"reimbursable",
 ] as const;
 
+export const REVIEW_VIEWS = [
+	"ready",
+	"total",
+	"items",
+	"closed",
+	"allocation",
+	"conflict",
+	"details",
+] as const;
+export const REVIEW_LABELS = {
+	ready: [
+		"Ready to assign",
+		"Choose the beneficiary, category and funding method",
+	],
+	total: ["Missing total", "Refresh details or attach a receipt"],
+	items: ["Missing items", "Refresh details or attach an invoice"],
+	closed: ["Cancelled or returned", "Check charges and refunds before filing"],
+	allocation: [
+		"Filed without allocation",
+		"Assign the beneficiary or reopen the order",
+	],
+	conflict: [
+		"Conflicting assignments",
+		"Review order and item assignments before filing",
+	],
+	details: [
+		"Incomplete after refresh",
+		"Check the store session and retry missing details",
+	],
+} as const;
 export const orderListInput = z.object({
+	exception: z.enum(REVIEW_VIEWS).optional(),
 	view: z.enum(ORDER_VIEWS).default("all"),
 	entityId: id.or(z.literal("unassigned")).optional(),
 	categoryId: id.or(z.literal("uncategorized")).optional(),

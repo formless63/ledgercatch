@@ -19,6 +19,7 @@ import {
 	Panel,
 	Tag,
 } from "#/components/app/primitives";
+import { useReviewBatch } from "#/components/orders/review-batch";
 import { RuleEditor } from "#/components/rules/rule-editor";
 import { RuleSuggestions } from "#/components/rules/rule-suggestions";
 import {
@@ -35,7 +36,7 @@ import {
 	useBootstrap,
 	useInvalidateLedger,
 } from "#/features/ledger/hooks";
-import { listRules, runRulesOnInbox } from "#/features/ledger/ledger.functions";
+import { listRules } from "#/features/ledger/ledger.functions";
 import {
 	reorderRules,
 	setRuleEnabled,
@@ -125,19 +126,7 @@ function RulesPage() {
 		onSuccess: () => invalidate(),
 		onError: (error) => toast.error(errorText(error)),
 	});
-	const apply = useMutation({
-		mutationFn: () => runRulesOnInbox(),
-		onSuccess: async (result) => {
-			toast.success(
-				result.changed
-					? `Rules updated ${result.changed} inbox order${result.changed === 1 ? "" : "s"}`
-					: "No inbox orders changed",
-			);
-			await invalidate();
-		},
-		onError: (error) => toast.error(errorText(error)),
-	});
-
+	const apply = useReviewBatch();
 	const move = (index: number, delta: number) => {
 		const ids = rows.map((r) => r.id);
 		const target = index + delta;
@@ -181,11 +170,11 @@ function RulesPage() {
 				actions={
 					<>
 						<Button
-							disabled={apply.isPending || rows.length === 0}
-							onClick={() => apply.mutate()}
+							disabled={apply.busy || rows.length === 0}
+							onClick={() => apply.start({ mode: "rules" })}
 						>
 							<IconPlayerPlay />
-							{apply.isPending ? "Applying…" : "Apply rules to inbox now"}
+							{apply.busy ? "Checking…" : "Preview inbox rules"}
 						</Button>
 						<Button
 							variant="primary"
@@ -198,7 +187,9 @@ function RulesPage() {
 			/>
 			<div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,34rem)]">
 				<div className="min-w-0 space-y-3">
-					<RuleSuggestions />
+					{apply.panel}
+					{apply.history}
+					<RuleSuggestions onDraft={openNew} priority={nextPriority} />
 					{rules.isLoading ? (
 						<p className="py-8 text-center text-xs text-muted-foreground">
 							Loading rules…
@@ -331,7 +322,7 @@ function RulesPage() {
 					) : (
 						<div className="hidden rounded border border-dashed border-border px-4 py-10 text-center text-xs text-muted-foreground xl:block">
 							Select a rule to edit, or create one. The editor previews matching
-							recent orders as you type.
+							all inbox orders as you type.
 						</div>
 					)}
 				</div>

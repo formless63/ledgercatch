@@ -1,9 +1,14 @@
 import { useState } from "react";
 
 /** Checkbox ranges follow the visible order, with the last plain click as anchor. */
-export function useOrderSelection(rows: readonly { id: string }[], scope = "") {
+export function useOrderSelection(
+	rows: readonly { id: string }[],
+	scope = "",
+	matching?: readonly { id: string }[],
+) {
 	const ids = rows.map((row) => row.id);
-	const order = ids.join(",");
+	const candidates = matching?.map((r) => r.id) ?? ids;
+	const order = `${ids.join(",")}|${candidates.join(",")}`;
 	const [state, setState] = useState(() => ({
 		scope,
 		order,
@@ -18,7 +23,9 @@ export function useOrderSelection(rows: readonly { id: string }[], scope = "") {
 			scope,
 			order,
 			selected: new Set(
-				state.scope === scope ? ids.filter((id) => state.selected.has(id)) : [],
+				state.scope === scope
+					? candidates.filter((id) => state.selected.has(id))
+					: [],
 			),
 			anchor: null,
 		};
@@ -29,7 +36,7 @@ export function useOrderSelection(rows: readonly { id: string }[], scope = "") {
 		setState({
 			scope,
 			order,
-			selected: new Set(ids.filter((id) => selected.has(id))),
+			selected: new Set(candidates.filter((id) => selected.has(id))),
 			anchor: null,
 		});
 

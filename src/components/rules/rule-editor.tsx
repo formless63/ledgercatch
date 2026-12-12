@@ -5,21 +5,20 @@ import {
 	IconTrash,
 	IconX,
 } from "@tabler/icons-react";
-import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { formatDate, STORE_META } from "#/components/app/format";
 import {
 	Button,
-	EntityChip,
 	Field,
 	Input,
 	Money,
 	Select,
 	StoreMark,
-	Tag,
 } from "#/components/app/primitives";
+import { useReviewDescription } from "#/components/orders/review-batch";
 import { errorText, Switch } from "#/components/settings/ui";
 import { useBootstrap, useInvalidateLedger } from "#/features/ledger/hooks";
 import {
@@ -181,7 +180,8 @@ export function RuleEditor({
 	onClose: () => void;
 	onSaved: (id: string) => void;
 }) {
-	const { activeEntities, activeCategories, data, entityById } = useBootstrap();
+	const { activeEntities, activeCategories, data } = useBootstrap();
+	const describe = useReviewDescription();
 	const invalidate = useInvalidateLedger();
 	const [draft, setDraft] = useState(initial);
 	const set = (patch: Partial<RuleDraft>) =>
@@ -193,14 +193,14 @@ export function RuleEditor({
 
 	const input = useMemo(() => draftToInput(draft), [draft]);
 	const debounced = useDebounced(
-		conditionsValid ? JSON.stringify({ ...input, enabled: true }) : null,
+		conditionsValid ? JSON.stringify(input) : null,
 		400,
 	);
 	const dryRun = useQuery({
 		queryKey: ["ledger", "rules", "dry-run", debounced],
 		queryFn: () => dryRunRule({ data: JSON.parse(debounced as string) }),
 		enabled: debounced != null,
-		placeholderData: keepPreviousData,
+
 		staleTime: 30_000,
 	});
 
@@ -418,7 +418,7 @@ export function RuleEditor({
 							: dryRun.isFetching
 								? "checking…"
 								: dryRun.data
-									? `${dryRun.data.matchCount} of ${dryRun.data.scanned} recent orders`
+									? `${dryRun.data.matchCount} of ${dryRun.data.scanned} inbox orders`
 									: ""}
 					</span>
 				</header>
@@ -454,26 +454,15 @@ export function RuleEditor({
 									</span>
 									<Money minor={order.totalMinor} currency={order.currency} />
 								</Link>
+								{describe(order)}
 							</li>
 						))}
 					</ul>
 				) : (
 					<p className="p-3 text-center text-[11px] text-muted-foreground">
 						{dryRun.data
-							? "No recent orders match."
+							? "No inbox orders match."
 							: "Start typing a condition."}
-					</p>
-				)}
-				{dryRun.data && dryRun.data.matchCount > dryRun.data.matches.length && (
-					<p className="border-t border-border px-2 py-1 text-[10px] text-muted-foreground">
-						Showing first {dryRun.data.matches.length}.
-					</p>
-				)}
-				{draft.entityId && dryRun.data && dryRun.data.matchCount > 0 && (
-					<p className="flex items-center gap-1 border-t border-border px-2 py-1 text-[11px] text-muted-foreground">
-						Would assign{" "}
-						<EntityChip short entity={entityById.get(draft.entityId)} />
-						{draft.file === "yes" && <Tag tone="success">filed</Tag>}
 					</p>
 				)}
 			</section>

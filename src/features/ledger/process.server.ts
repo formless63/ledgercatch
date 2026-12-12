@@ -121,7 +121,7 @@ export async function applyRulesToNewOrder(
 		.select()
 		.from(rules)
 		.where(and(eq(rules.ownerId, ownerId), eq(rules.enabled, true)))
-		.orderBy(asc(rules.priority));
+		.orderBy(asc(rules.priority), asc(rules.id));
 	if (activeRules.length === 0) return;
 	const subject = await loadRuleSubject(tx, ownerId, orderId);
 	if (!subject) return;
@@ -157,43 +157,47 @@ export async function applyRulesToNewOrder(
 		throw new Error("Unknown entity");
 
 	const [order] = await tx
-		.select({ entityId: orders.entityId, tags: orders.tags })
+		.select()
 		.from(orders)
 		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)));
-	const entityId = order?.entityId ?? actions.entityId ?? null;
+	if (!order || order.reviewState !== "inbox") return;
+	const protectedField = (field: string) => order.manualFields.includes(field);
+	const entityId =
+		order.entityId ??
+		(protectedField("entityId") ? null : (actions.entityId ?? null));
+	if (
+		order.reimbursableOverride !== null ||
+		protectedField("reimbursableOverride")
+	)
+		delete actions.reimbursable;
 	await tx
 		.update(orders)
 		.set({
 			entityId,
-			...(actions.categoryId ? { categoryId: actions.categoryId } : {}),
+			...(actions.categoryId &&
+			!order.categoryId &&
+			!protectedField("categoryId")
+				? { categoryId: actions.categoryId }
+				: {}),
 			...(actions.reimbursable === "yes"
 				? { reimbursableOverride: true }
 				: actions.reimbursable === "no"
 					? { reimbursableOverride: false }
 					: {}),
-			...(actions.tags?.length
+			...(actions.tags?.length && !protectedField("tags")
 				? { tags: [...new Set([...(order?.tags ?? []), ...actions.tags])] }
 				: {}),
-			...(actions.file && entityId
+			...(actions.file && entityId && !protectedField("reviewState")
 				? { reviewState: "filed" as const, filedAt: new Date() }
 				: {}),
 			ruleId: matchedRuleIds[0],
 			updatedAt: new Date(),
 		})
 		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)));
-	for (const ruleId of matchedRuleIds) {
-		const [rule] = await tx
-			.select({ matchCount: rules.matchCount })
-			.from(rules)
-			.where(eq(rules.id, ruleId));
-		await tx
-			.update(rules)
-			.set({
-				matchCount: (rule?.matchCount ?? 0) + 1,
-				lastMatchedAt: new Date(),
-			})
-			.where(eq(rules.id, ruleId));
-	}
+	await tx
+		.update(rules)
+		.set({ matchCount: sql`${rules.matchCount}+1`, lastMatchedAt: new Date() })
+		.where(and(eq(rules.ownerId, ownerId), inArray(rules.id, matchedRuleIds)));
 	await audit(
 		tx,
 		{ type: "system", id: "rules" },
@@ -459,29 +463,8 @@ export async function processCapture(captureId: string) {
 
 /** Re-run rules for unassigned inbox orders (manual "apply rules" action). */
 export async function applyRulesToInbox(ownerId: string) {
-	const inbox = await db
-		.select({ id: orders.id, ruleId: orders.ruleId })
-		.from(orders)
-		.where(and(eq(orders.ownerId, ownerId), eq(orders.reviewState, "inbox")));
-	let changed = 0;
-	// Small transactions so a large inbox never holds locks against the worker.
-	for (let i = 0; i < inbox.length; i += 25) {
-		const batch = inbox.slice(i, i + 25);
-		await db.transaction(async (tx) => {
-			for (const { id, ruleId } of batch) {
-				await applyRulesToNewOrder(tx, ownerId, id);
-				const [after] = await tx
-					.select({ ruleId: orders.ruleId })
-					.from(orders)
-					.where(eq(orders.id, id));
-				if (after?.ruleId && after.ruleId !== ruleId) changed++;
-				await recomputeAllocations(tx, id);
-			}
-		});
-	}
-	if (changed)
-		publishLedgerEvent(ownerId, { type: "orders", orderIds: [], created: 0 });
-	return { changed };
+	const { commitReviewForOwner } = await import("./review-plan.server");
+	return commitReviewForOwner(ownerId, { mode: "rules" });
 }
 
 export async function ordersExist(

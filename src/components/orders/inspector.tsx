@@ -141,7 +141,19 @@ export function OrderInspector({
 				</div>
 			</header>
 
-			<PaymentsSection key={order.id} order={order} />
+			{order.reviewState === "inbox" && (
+				<p className="text-xs font-medium">
+					{order.totalMinor == null
+						? "Check the missing total before filing"
+						: !order.entityId
+							? "Choose an entity or review individual item assignments"
+							: !order.categoryId
+								? "Choose a category or check item categories"
+								: !order.paymentMethodId
+									? "Confirm the funding method"
+									: "Check the assignment and file"}
+				</p>
+			)}
 			{/* Quick actions */}
 			<section className="flex flex-col gap-2 rounded border border-border bg-card p-2">
 				<SectionLabel>Assign entity</SectionLabel>
@@ -241,6 +253,7 @@ export function OrderInspector({
 				</div>
 			</section>
 
+			<PaymentsSection key={order.id} order={order} />
 			<RulesHint detail={detail.data} />
 
 			<Panel

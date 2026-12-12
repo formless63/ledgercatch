@@ -13,7 +13,6 @@ import {
 	inArray,
 	isNull,
 	lte,
-	notExists,
 	type SQL,
 	sql,
 } from "drizzle-orm";
@@ -33,6 +32,7 @@ import { exactMinor } from "./amount";
 import {
 	evidenceCountForOrder,
 	linkedDocumentForOrder,
+	missingEvidenceForOrder,
 } from "./attachment-scope";
 import { requeueCapture } from "./captures.server";
 import {
@@ -60,6 +60,7 @@ import type {
 import { audit, recomputeAllocations, type Tx } from "./orders.server";
 import { afterClaims, emitOrderEvent } from "./outbound.server";
 import { applyRulesToInbox, loadRuleSubject } from "./process.server";
+import { reviewConditions } from "./review-views.server";
 import { evaluateRules, ruleMatches } from "./rules";
 import {
 	allocations,
@@ -254,7 +255,7 @@ export async function listOrders(input: z.output<typeof orderListInput>) {
 	return listOrdersForOwner((await requireUser()).id, input);
 }
 
-export async function listOrdersForOwner(
+export function orderListConditionsForOwner(
 	ownerId: string,
 	input: z.output<typeof orderListInput>,
 ) {
@@ -288,26 +289,21 @@ export async function listOrdersForOwner(
 			),
 		);
 	}
-	if (input.missingInvoice)
-		where.push(
-			notExists(
-				db
-					.select({ one: sql`1` })
-					.from(documents)
-					.where(
-						and(
-							eq(documents.orderId, orders.id),
-							inArray(documents.kind, ["invoice", "receipt"]),
-						),
-					),
-			),
-		);
+	if (input.missingInvoice) where.push(missingEvidenceForOrder(ownerId));
+	if (input.exception) where.push(reviewConditions(ownerId)[input.exception]);
 	if (input.q) {
 		const query = input.q;
 		where.push(
 			sql`(${orders.searchVector} @@ websearch_to_tsquery('simple', ${query}) or ${orders.externalOrderId} ilike ${`%${query}%`} or ${orders.merchantName} ilike ${`%${query}%`})`,
 		);
 	}
+	return where;
+}
+export async function listOrdersForOwner(
+	ownerId: string,
+	input: z.output<typeof orderListInput>,
+) {
+	const where = orderListConditionsForOwner(ownerId, input);
 	const orderBy =
 		input.sort === "date_asc"
 			? [asc(orders.orderDate), asc(orders.firstSeenAt)]
@@ -353,7 +349,7 @@ export async function listOrdersForOwner(
 			firstItemImage: sql<
 				string | null
 			>`(select i.image_url from ${orderItems} i where i.order_id = "orders"."id" and i.image_url is not null order by i.position limit 1)`,
-			documentCount: evidenceCountForOrder(user.id),
+			documentCount: evidenceCountForOrder(ownerId),
 			total: sql<number>`count(*) over()`.mapWith(Number),
 		})
 		.from(orders)
@@ -605,6 +601,10 @@ export async function updateOrder(input: z.output<typeof orderUpdateInput>) {
 	return updateOrderForOwner((await requireUser()).id, input);
 }
 
+function manualDecisionFields(changes: Record<string, unknown>) {
+	const keys = Object.keys(changes).filter((k) => changes[k] !== undefined);
+	return sql`array(select distinct unnest(${orders.manualFields} || ${sql.param(keys)}::text[]))`;
+}
 export async function updateOrderForOwner(
 	ownerId: string,
 	input: z.output<typeof orderUpdateInput>,
@@ -621,10 +621,11 @@ export async function updateOrderForOwner(
 	for (const [key, value] of Object.entries(changes))
 		if (value !== undefined) (set as Record<string, unknown>)[key] = value;
 	if (changes.reviewState === "filed") set.filedAt = new Date();
+	const manualFields = manualDecisionFields(changes);
 	await db.transaction(async (tx) => {
 		await tx
 			.update(orders)
-			.set(set)
+			.set({ ...set, manualFields })
 			.where(and(eq(orders.id, id), eq(orders.ownerId, ownerId)));
 		await recomputeAllocations(tx, id);
 		await audit(tx, { type: "user", id: user.id }, "order.updated", id, {
@@ -662,11 +663,12 @@ export async function bulkUpdateOrdersForOwner(
 	for (const [key, value] of Object.entries(changes))
 		if (value !== undefined) (set as Record<string, unknown>)[key] = value;
 	if (changes.reviewState === "filed") set.filedAt = new Date();
+	const manualFields = manualDecisionFields(changes);
 	await db.transaction(async (tx) => {
 		for (const { id } of owned) {
 			await tx
 				.update(orders)
-				.set(set)
+				.set({ ...set, manualFields })
 				.where(and(eq(orders.id, id), eq(orders.ownerId, ownerId)));
 			await recomputeAllocations(tx, id);
 			await audit(tx, { type: "user", id: user.id }, "order.updated", id, {
@@ -1496,16 +1498,32 @@ export async function deleteRuleForOwner(ownerId: string, ruleId: string) {
 	return { ok: true };
 }
 
-/** Which of the most recent orders a draft rule would match. */
+/** Show draft matches and effective changes under the complete inbox rule set. */
 export async function dryRunRule(input: z.output<typeof ruleInput>) {
-	return dryRunRuleForOwner((await requireUser()).id, input);
+	return previewInboxDraftForOwner((await requireUser()).id, input);
 }
 
+export async function previewInboxDraftForOwner(
+	ownerId: string,
+	input: z.output<typeof ruleInput>,
+) {
+	const { previewReviewForOwner } = await import("./review-plan.server");
+	const preview = await previewReviewForOwner(
+		ownerId,
+		{ mode: "rules" },
+		input,
+	);
+	const matches = preview.rows.filter((row) =>
+		row.matchingIds.includes(input.id ?? "draft"),
+	);
+	return { scanned: preview.scanned, matches, matchCount: matches.length };
+}
+
+/** REST and MCP keep their historical sample, including already filed orders. */
 export async function dryRunRuleForOwner(
 	ownerId: string,
 	input: z.output<typeof ruleInput>,
 ) {
-	const user = { id: ownerId };
 	const recent = await db
 		.select({
 			id: orders.id,
@@ -1515,17 +1533,50 @@ export async function dryRunRuleForOwner(
 			orderDate: orders.orderDate,
 			totalMinor: orders.totalMinor,
 			currency: orders.currency,
+			paymentLast4: paymentMethods.last4,
+			placedByGroup: orders.placedByGroup,
+			shipToAddress: orders.shipToAddress,
+			checkoutEmailDomain: orders.checkoutEmailDomain,
+			itemTitles: sql<
+				string[]
+			>`array(select i.title from ${orderItems} i where i.order_id="orders"."id")`,
+			skus: sql<
+				string[]
+			>`array(select i.sku from ${orderItems} i where i.order_id="orders"."id" and i.sku is not null)`,
 		})
 		.from(orders)
-		.where(eq(orders.ownerId, user.id))
-		.orderBy(desc(orders.lastCapturedAt))
+		.leftJoin(
+			paymentMethods,
+			and(
+				eq(paymentMethods.id, orders.paymentMethodId),
+				eq(paymentMethods.ownerId, ownerId),
+			),
+		)
+		.where(eq(orders.ownerId, ownerId))
+		.orderBy(desc(orders.lastCapturedAt), asc(orders.id))
 		.limit(300);
-	const draft = { id: input.id ?? "draft", ...input };
-	const matches: typeof recent = [];
-	for (const order of recent) {
-		const subject = await loadRuleSubject(db, ownerId, order.id);
-		if (subject && ruleMatches(draft, subject)) matches.push(order);
-	}
+	const draft = { ...input, id: input.id ?? "draft" };
+	const matches = recent
+		.filter((row) => ruleMatches(draft, { ...row, merchant: row.merchantName }))
+		.map(
+			({
+				id,
+				externalOrderId,
+				merchantName,
+				source,
+				orderDate,
+				totalMinor,
+				currency,
+			}) => ({
+				id,
+				externalOrderId,
+				merchantName,
+				source,
+				orderDate,
+				totalMinor,
+				currency,
+			}),
+		);
 	return {
 		scanned: recent.length,
 		matches: matches.slice(0, 50),

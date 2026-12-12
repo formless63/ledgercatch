@@ -45,12 +45,16 @@ import {
 	ORDER_VIEWS,
 	type OrderListInput,
 	REIMBURSEMENT_FILTERS,
+	REVIEW_LABELS,
+	REVIEW_VIEWS,
 } from "#/features/ledger/inputs";
 import { listOrders } from "#/features/ledger/ledger.functions";
 import type { OrderListRow } from "#/features/ledger/ledger.server";
+import type { ReviewChanges } from "#/features/ledger/review-input";
 import { cn } from "#/lib/utils";
 import { STORE_IDS } from "#/shared/capture";
 import { ManualOrderDialog } from "./manual-order-dialog";
+import { useReviewBatch } from "./review-batch";
 import {
 	categoryLabel,
 	downloadText,
@@ -67,6 +71,7 @@ import { useOrderSelection } from "./use-order-selection";
 const routeApi = getRouteApi("/app/orders/");
 
 export type OrdersSearch = {
+	exception?: string;
 	q?: string;
 	entity?: string;
 	category?: string;
@@ -110,6 +115,7 @@ export function toListInput(search: OrdersSearch): OrderListInput {
 			? search.entity
 			: undefined;
 	return {
+		exception: oneOf(REVIEW_VIEWS, search.exception),
 		view: oneOf(ORDER_VIEWS, search.view) ?? "all",
 		entityId: entity,
 		categoryId:
@@ -141,7 +147,7 @@ export function OrdersPage() {
 		categoryById,
 		paymentMethodById,
 	} = bootstrap;
-	const { bulk, exportOrders } = useOrderActions();
+	const { exportOrders } = useOrderActions();
 	const [manualOpen, setManualOpen] = useState(false);
 
 	const input = useMemo(() => toListInput(search), [search]);
@@ -192,6 +198,9 @@ export function OrdersPage() {
 	const selectedIds = rows
 		.filter((row) => selected.has(row.id))
 		.map((r) => r.id);
+	const batch = useReviewBatch(() => setSelected(new Set()));
+	const review = (changes: ReviewChanges) =>
+		batch.start({ mode: "manual", ids: selectedIds, filters: input, changes });
 	const allChecked = rows.length > 0 && selectedIds.length === rows.length;
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset on filter change
@@ -329,6 +338,13 @@ export function OrdersPage() {
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+				{batch.panel}
+				{batch.history}
+				{input.exception && (
+					<Button onClick={() => setSearch({ exception: undefined })}>
+						{REVIEW_LABELS[input.exception][0]} ×
+					</Button>
+				)}
 				<h1 className="text-base font-semibold tracking-tight">Orders</h1>
 				<span className="font-mono text-xs text-muted-foreground">
 					{query.isPending ? "…" : total.toLocaleString()}
@@ -546,8 +562,7 @@ export function OrdersPage() {
 						onChange={(event) => {
 							const value = event.target.value;
 							if (value)
-								bulk.mutate({
-									ids: selectedIds,
+								review({
 									entityId: value === "none" ? null : value,
 								});
 						}}
@@ -567,8 +582,7 @@ export function OrdersPage() {
 						onChange={(event) => {
 							const value = event.target.value;
 							if (value)
-								bulk.mutate({
-									ids: selectedIds,
+								review({
 									categoryId: value === "none" ? null : value,
 								});
 						}}
@@ -583,8 +597,7 @@ export function OrdersPage() {
 					</Select>
 					<Button
 						onClick={() => {
-							bulk.mutate({ ids: selectedIds, reviewState: "filed" });
-							setSelected(new Set());
+							review({ reviewState: "filed" });
 						}}
 					>
 						<IconCheck />
@@ -592,8 +605,7 @@ export function OrdersPage() {
 					</Button>
 					<Button
 						onClick={() => {
-							bulk.mutate({ ids: selectedIds, reviewState: "ignored" });
-							setSelected(new Set());
+							review({ reviewState: "ignored" });
 						}}
 					>
 						<IconArchive />

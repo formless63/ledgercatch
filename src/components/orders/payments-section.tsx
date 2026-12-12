@@ -58,6 +58,30 @@ export function PaymentsSection({ order }: { order: PaymentOrder }) {
 		onError: (error) => toast.error(errorMessage(error)),
 	});
 	const data = query.data;
+	if (data && !data.payments.length)
+		return (
+			<section
+				aria-label="Recorded payment summary"
+				className="flex items-center justify-between gap-1 rounded border border-border px-2 py-1 text-xs"
+			>
+				<span>No payments recorded · status unknown</span>
+				<Button
+					size="xs"
+					disabled={!order.currency}
+					title={
+						order.currency
+							? "Record money already paid"
+							: "Order currency is required"
+					}
+					onClick={() => setOpen(true)}
+				>
+					Record payment
+				</Button>
+				{open && (
+					<RecordPaymentDialog order={order} onClose={() => setOpen(false)} />
+				)}
+			</section>
+		);
 	return (
 		<Panel
 			title="Payments"

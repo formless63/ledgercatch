@@ -120,6 +120,13 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await expect(checked()).toHaveCount(1);
 		await expect(page).toHaveURL(`${baseURL}/app`);
 
+		const confirmReview = async () => {
+			await page.getByRole("button", { name: "Apply reviewed changes" }).click();
+			await expect(
+				page.getByRole("dialog", { name: "Review changes" }),
+			).toBeHidden();
+		};
+
 		// Text matches item titles and cannot select an order belonging to another owner.
 		await page.getByRole("searchbox", { name: "Search inbox" }).fill("ESP32");
 		await expect(boxes()).toHaveCount(2);
@@ -129,6 +136,7 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await page
 			.getByRole("combobox", { name: "Assign selected to category" })
 			.selectOption(equipment);
+		await confirmReview();
 		await expect
 			.poll(async () =>
 				(
@@ -142,6 +150,7 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await page
 			.getByRole("combobox", { name: "Assign selected to entity" })
 			.selectOption(studio);
+		await confirmReview();
 		await expect
 			.poll(async () =>
 				(
@@ -176,6 +185,7 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await page
 			.getByRole("combobox", { name: "Assign selected to category" })
 			.selectOption("none");
+		await confirmReview();
 		await expect
 			.poll(async () =>
 				(
@@ -216,6 +226,7 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await page
 			.getByRole("combobox", { name: "Assign selected to category" })
 			.selectOption(materials);
+		await confirmReview();
 		await expect
 			.poll(async () =>
 				(
@@ -380,6 +391,7 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await page
 			.getByRole("combobox", { name: "Assign selected to category" })
 			.selectOption(equipment);
+		await confirmReview();
 		await expect(boxes()).toHaveCount(0);
 		await page
 			.getByRole("combobox", { name: "Filter orders by category" })

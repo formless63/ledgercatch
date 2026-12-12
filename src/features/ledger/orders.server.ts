@@ -279,7 +279,9 @@ export async function upsertParsedOrder(
 	}
 	const patch = buildOrderPatch(existing ?? null, parsed);
 	const paymentMethodId =
-		parsed.paymentLast4 && !existing?.paymentMethodId
+		parsed.paymentLast4 &&
+		!existing?.paymentMethodId &&
+		!existing?.manualFields.includes("paymentMethodId")
 			? await resolvePaymentMethod(
 					tx,
 					ownerId,
