@@ -1,13 +1,4 @@
-/**
- * Parser for captures of kind "email": deterministic chain (schema.org
- * markup → store email parsers → platform/text heuristics), then AI
- * extraction on the visible text. When orders are found, invoice-like PDF
- * attachments are tagged with (source, externalOrderId) so capture
- * processing links them to the order (linkPendingDocuments).
- */
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { db } from "#/db";
-import { documents } from "#/features/ledger/schema";
+/** Email and its attachments are one capture, even on replay. */
 import {
 	aiConfigured,
 	extractWithAi,
@@ -16,9 +7,10 @@ import { buildEmailContext } from "#/features/parsing/email/common";
 import { shopIdentity } from "#/features/parsing/email/generic";
 import { parseEmailMessage } from "#/features/parsing/email/index";
 import type { EmailMessage } from "#/features/parsing/email/types";
-import type { ParsedOrder, ParseResult } from "#/features/parsing/types";
+import type { ParseResult } from "#/features/parsing/types";
 import { storeIdSchema } from "#/shared/capture";
 import type { CaptureRow, KindParseOutcome } from "../types";
+import { parseAttachments } from "./attachments.server";
 import type { EmailCaptureBody } from "./types";
 
 function bodyOf(capture: CaptureRow): Partial<EmailCaptureBody> {
@@ -48,16 +40,6 @@ export function emailFromCapture(capture: CaptureRow): EmailMessage {
 			contentType: a.contentType,
 		})),
 	};
-}
-
-/** Mirrors ledger/process.server genericOrderKey (kept local: no import cycle). */
-function genericKey(url: string | undefined, externalOrderId: string) {
-	let host = "unknown";
-	try {
-		if (url) host = new URL(url).hostname.replace(/^www\./, "");
-	} catch {}
-	const id = externalOrderId.trim();
-	return id.startsWith(`${host}:`) ? id : `${host}:${id}`;
 }
 
 async function aiFallback(
@@ -93,65 +75,17 @@ async function aiFallback(
 	return { result, parserId: "email-ai", version: 2 };
 }
 
-const INVOICE_HINT = /invoice|rechnung|factur|faktura|receipt|bill\b|beleg/i;
-
-/**
- * Tag PDF attachments with the order they belong to. One order → every PDF;
- * several orders → only PDFs whose file name contains the order number.
- */
-export async function linkEmailAttachments(
-	capture: CaptureRow,
-	email: EmailMessage,
-	orders: ParsedOrder[],
-) {
-	const body = bodyOf(capture);
-	const pdfs = (body.attachments ?? []).filter(
-		(a) => a.contentType === "application/pdf",
-	);
-	if (pdfs.length === 0 || orders.length === 0) return;
-	const subjectSaysInvoice = INVOICE_HINT.test(email.subject);
-	for (const pdf of pdfs) {
-		const order =
-			orders.length === 1
-				? orders[0]
-				: orders.find((o) =>
-						pdf.fileName
-							.replace(/\s+/g, "")
-							.includes(o.externalOrderId.replace(/\s+/g, "")),
-					);
-		if (!order) continue;
-		const externalOrderId =
-			capture.source === "generic"
-				? genericKey(order.orderUrl ?? capture.pageUrl, order.externalOrderId)
-				: order.externalOrderId;
-		const isInvoice =
-			INVOICE_HINT.test(pdf.fileName) ||
-			subjectSaysInvoice ||
-			// DigiKey / Mouser attach the invoice to shipping notices.
-			((capture.source === "digikey" || capture.source === "mouser") &&
-				/ship|invoice/i.test(email.subject));
-		await db
-			.update(documents)
-			.set({
-				source: capture.source,
-				externalOrderId,
-				...(isInvoice ? { kind: "invoice" as const } : {}),
-			})
-			.where(
-				and(
-					eq(documents.ownerId, capture.ownerId),
-					inArray(documents.id, [pdf.documentId]),
-					isNull(documents.orderId),
-				),
-			);
-	}
-}
-
 export async function parseEmailCapture(
 	capture: CaptureRow,
 ): Promise<KindParseOutcome> {
 	const email = emailFromCapture(capture);
 	let outcome: KindParseOutcome = parseEmailMessage(email);
+	const body = bodyOf(capture);
+	if (body.attachments?.length || body.skippedAttachments)
+		return parseAttachments(capture, email, body, outcome);
+	// Itemized Zoro replays also need the guarded merge, even without files.
+	if (outcome.parserId === "email-zoro")
+		return { ...outcome, emailEvidence: [] };
 	if (outcome.result.outcome !== "orders") {
 		const reason = outcome.result.reason;
 		const ai = await aiFallback(capture, email, reason).catch(
@@ -173,7 +107,5 @@ export async function parseEmailCapture(
 			outcome = { ...outcome, result };
 		}
 	}
-	if (outcome.result.outcome === "orders")
-		await linkEmailAttachments(capture, email, outcome.result.orders);
 	return outcome;
 }

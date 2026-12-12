@@ -26,6 +26,12 @@ export type CaptureChannel =
 
 export type KindParseOutcome = {
 	result: ParseResult;
+	/** Verified email evidence, applied with the order in the parse transaction. */
+	emailEvidence?: Array<{
+		documentId: string;
+		externalOrderId: string;
+		kind?: "invoice" | "receipt";
+	}>;
 	parserId: string;
 	version: number;
 };

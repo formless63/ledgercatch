@@ -4,10 +4,11 @@ import { maybeQueueEnrichment } from "#/features/ingress/enrichment/queue.server
 import { settleDetailReceiptsForOwner } from "#/features/ingress/enrichment/receipts.server";
 import { recordImportOutcomeForOwner } from "#/features/ingress/imports/outcome.server";
 import { parseCaptureByKind } from "#/features/ingress/kinds.server";
+import type { KindParseOutcome } from "#/features/ingress/types";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
 import { extractWithAi } from "#/features/parsing/ai-extract.server";
 import { getParser } from "#/features/parsing/registry";
-import type { ParseResult, ParserInput } from "#/features/parsing/types";
+import type { ParserInput } from "#/features/parsing/types";
 import type { CapturePayload, StoreId } from "#/shared/capture";
 import { linkPendingDocuments } from "./documents.server";
 import { publishLedgerEvent } from "./events.server";
@@ -52,7 +53,7 @@ function payloadOf(capture: typeof captures.$inferSelect): CapturePayload {
 
 async function runParser(
 	capture: typeof captures.$inferSelect,
-): Promise<{ result: ParseResult; parserId: string; version: number }> {
+): Promise<KindParseOutcome> {
 	const byKind = await parseCaptureByKind(capture);
 	if (byKind) return byKind;
 	const input: ParserInput = {
@@ -351,14 +352,17 @@ export async function processCapture(captureId: string) {
 		orderId: string;
 		created: boolean;
 		externalOrderId: string;
+		held?: boolean;
 	}> = [];
-	await db.transaction(async (tx) => {
-		await resetCaptureSupportForOwner(tx, capture.ownerId, captureId);
-		for (const parsedOrder of result.orders) {
-			if (!parsedOrder.externalOrderId) continue;
-			// Unknown stores share source "generic": namespace their order numbers
-			// by shop host so two shops' "#1001" never merge.
-			const order =
+	const evidence = parsed.emailEvidence
+		? await import("#/features/ingress/email/attachment-links.server")
+		: null;
+	// Unknown stores share source "generic". Resolve each key once for
+	// history checks, upserts and the documents linked in this transaction.
+	const candidates = result.orders
+		.filter((order) => order.externalOrderId)
+		.map((parsedOrder) => ({
+			order:
 				source === "generic"
 					? {
 							...parsedOrder,
@@ -367,22 +371,47 @@ export async function processCapture(captureId: string) {
 								parsedOrder.externalOrderId,
 							),
 						}
-					: parsedOrder;
+					: parsedOrder,
+			links: parsed.emailEvidence?.filter(
+				(link) => link.externalOrderId === parsedOrder.externalOrderId,
+			),
+		}));
+	const commit = async (tx: Tx) => {
+		await resetCaptureSupportForOwner(tx, capture.ownerId, captureId);
+		if (evidence)
+			await evidence.checkEmailHistoryForOwner(
+				tx,
+				capture,
+				candidates.map(({ order }) => order.externalOrderId),
+			);
+		for (const { order, links } of candidates) {
 			const outcome = await upsertParsedOrder(
 				tx,
 				capture.ownerId,
 				source,
 				order,
 				captureId,
+				evidence?.checkEmailMergeForOwner,
 			);
-			touched.push({ ...outcome, externalOrderId: order.externalOrderId });
-			if (
-				"reviewReason" in outcome &&
-				typeof outcome.reviewReason === "string"
-			) {
+			touched.push({
+				...outcome,
+				externalOrderId: order.externalOrderId,
+				held: Boolean(outcome.reviewReason),
+			});
+			if (outcome.reviewReason) {
+				if (evidence) throw new evidence.EmailReview(outcome.reviewReason);
 				holds.push(outcome.reviewReason);
 				continue;
 			}
+			if (evidence && links?.length)
+				await evidence.attachEmailDocumentsForOwner(
+					tx,
+					capture.ownerId,
+					source,
+					outcome.orderId,
+					order,
+					links,
+				);
 			if (capture.kind === "import_row")
 				await recordImportOutcomeForOwner(
 					tx,
@@ -414,7 +443,12 @@ export async function processCapture(captureId: string) {
 				const [current] = await tx
 					.select({ reviewState: orders.reviewState, ruleId: orders.ruleId })
 					.from(orders)
-					.where(eq(orders.id, outcome.orderId));
+					.where(
+						and(
+							eq(orders.ownerId, capture.ownerId),
+							eq(orders.id, outcome.orderId),
+						),
+					);
 				if (current?.reviewState === "inbox" && !current.ruleId)
 					await applyRulesToNewOrder(tx, capture.ownerId, outcome.orderId);
 			}
@@ -445,11 +479,51 @@ export async function processCapture(captureId: string) {
 				ordersFound: touched.length,
 				parsedAt: new Date(),
 			})
-			.where(eq(captures.id, captureId));
+			.where(
+				and(eq(captures.ownerId, capture.ownerId), eq(captures.id, captureId)),
+			);
 		await settleDetailReceiptsForOwner(tx, capture.ownerId, captureId);
-	});
+	};
+	if (evidence) {
+		const scope = and(
+			eq(captures.ownerId, capture.ownerId),
+			eq(captures.id, captureId),
+		);
+		const applied = await db.transaction(async (tx) => {
+			const [current] = await tx
+				.select({ status: captures.status })
+				.from(captures)
+				.where(scope)
+				.for("update");
+			if (!current || current.status === "ignored") return false;
+			// A later attachment may conflict after earlier orders were written.
+			// Discard those orders, transitions and queued jobs as a single unit.
+			try {
+				await tx.transaction(commit);
+				return true;
+			} catch (error) {
+				if (!(error instanceof evidence.EmailReview)) throw error;
+				await tx
+					.update(captures)
+					.set({
+						status: "needs_review",
+						error: error.message,
+						parserId,
+						parserVersion: version,
+						ordersFound: 0,
+						parsedAt: new Date(),
+					})
+					.where(scope);
+				return false;
+			}
+		});
+		if (!applied) {
+			publishLedgerEvent(capture.ownerId, { type: "capture", captureId });
+			return { outcome: "unsupported" };
+		}
+	} else await db.transaction(commit);
 
-	for (const order of touched)
+	for (const order of touched.filter((o) => !o.held))
 		await linkPendingDocuments(
 			capture.ownerId,
 			source,

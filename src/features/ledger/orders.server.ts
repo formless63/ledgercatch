@@ -131,6 +131,14 @@ export async function upsertParsedOrder(
 	source: string,
 	parsed: ParsedOrder,
 	captureId: string,
+	/** Channel-specific validation after acquiring the order and item locks. */
+	checkMerge?: (
+		tx: Tx,
+		ownerId: string,
+		existing: typeof orders.$inferSelect,
+		items: (typeof orderItems.$inferSelect)[],
+		parsed: ParsedOrder,
+	) => Promise<void>,
 ): Promise<{
 	orderId: string;
 	created: boolean;
@@ -153,6 +161,7 @@ export async function upsertParsedOrder(
 				.orderBy(asc(orderItems.position))
 				.for("update")
 		: [];
+	if (existing) await checkMerge?.(tx, ownerId, existing, currentItems, parsed);
 	const itemsReplaced = shouldReplaceItems(parsed, currentItems.length);
 	const unmatched = new Set(currentItems);
 	const incoming =

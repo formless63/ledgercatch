@@ -179,3 +179,76 @@ describe("email helpers", () => {
 		expect(registrableDomain("orders.acme.com")).toBe("acme.com");
 	});
 });
+
+it("reads both Zoro price layouts once, preserving the shop key and net line totals", () => {
+	const cells = [
+		"Item",
+		"Unit Price",
+		"Qty",
+		"Total Price",
+		"Insulated test lead",
+		"Zoro #: G1234567",
+		"Qty:1",
+		"Promo applied:",
+		"-$15.00",
+		"Unit Price:",
+		"$100.00",
+		"$100.00",
+		"1",
+		"$100.00",
+		"$85.00",
+		"Canvas pouch",
+		"Zoro #: G7654321",
+		"Qty:2",
+		"Unit Price:",
+		"$8.00",
+		"$8.00",
+		"2",
+		"$16.00",
+		"Subtotal",
+		"$101.00",
+		"Tax",
+		"$3.00",
+		"Order Total",
+		"$104.00",
+		"Reusable bag",
+		"Zoro #: G0000001",
+		"$8.00",
+	];
+	const { result, parserId } = parseEmailMessage({
+		source: "generic",
+		messageId: "test",
+		from: { address: "orders@e.zoro.com" },
+		subject: "Order confirmation #Z-55051",
+		attachments: [],
+		html: `<table>${cells.map((v) => `<tr><td><span>${v}</span></td></tr>`).join("")}</table>`,
+	});
+	expect(parserId).toBe("email-zoro");
+	expect(result).toMatchObject({
+		outcome: "orders",
+		warnings: [],
+		orders: [
+			{
+				externalOrderId: "Z-55051",
+				orderUrl: "https://zoro.com/",
+				totalMinor: 10400,
+				items: [
+					{
+						title: "Insulated test lead",
+						sku: "G1234567",
+						quantity: 1,
+						unitPriceMinor: 10000,
+						totalMinor: 8500,
+					},
+					{
+						title: "Canvas pouch",
+						sku: "G7654321",
+						quantity: 2,
+						unitPriceMinor: 800,
+						totalMinor: 1600,
+					},
+				],
+			},
+		],
+	});
+});

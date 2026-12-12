@@ -17,11 +17,12 @@ import {
 } from "./generic";
 import { EMAIL_STORE_PARSERS } from "./stores";
 import type { EmailMessage, EmailParseOutcome } from "./types";
+import { zoroItems } from "./zoro";
 
 export { detectStoreFromSender } from "./detect";
 export type { EmailMessage, EmailParseOutcome } from "./types";
 
-export const EMAIL_PARSER_VERSION = 1;
+export const EMAIL_PARSER_VERSION = 2;
 
 export function parseEmailMessage(email: EmailMessage): EmailParseOutcome {
 	let parserId = "email";
@@ -77,6 +78,22 @@ export function parseEmailMessage(email: EmailMessage): EmailParseOutcome {
 		}
 		const generic = genericEmailOrders(ctx);
 		if (generic.orders.length) parserId = "generic-email";
+		const order = generic.orders.length === 1 ? generic.orders[0] : undefined;
+		const items = order && zoroItems(ctx);
+		if (order && items) {
+			parserId = "email-zoro";
+			order.items = items;
+			// The displayed subtotal already includes item-level promotions.
+			const subtotal = items.reduce((sum, i) => sum + (i.totalMinor ?? 0), 0);
+			if (order.subtotalMinor === subtotal) {
+				delete order.discountMinor;
+				if (
+					order.totalMinor ===
+					subtotal + (order.taxMinor ?? 0) + (order.shippingMinor ?? 0)
+				)
+					generic.warnings = [];
+			}
+		}
 		return buildResult(
 			generic.orders,
 			generic.warnings,
