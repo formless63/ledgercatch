@@ -249,3 +249,70 @@ describe("templates and value location", () => {
 		);
 	});
 });
+
+describe("USD invoice reconciliation", () => {
+	const summary =
+		"Net Amount Additional Charges Tariff Amount Taxable Amount Sales Tax Total Amount\nUSD USD USD USD USD";
+	const prefix = `ARROW ELECTRONICS INC
+Invoice No 1000000001
+Invoice Date 16-May-2026
+Customer PO No WEB-SO00000100
+Customer contact Arrow Order No 10000001 / WEB-SO00000100 from 12-
+Sales representative May-2026
+Pos Material Quantity Price USD/UOM Amount USD
+1 TEST-001 Example 2 12.25 24.50
+Test component EACH
+for a controller
+Cust Ref. / PO No: WEB-SO00000100
+CUSTOMS TARIFF CHARGE 1 1.50 1.50
+2 FREIGHT^ARW 1 5.00 5.00
+${summary}
+24.50 5.00 1.50 31.00 2.48`;
+	const footer = "33.48\nTotal 2.48 33.48\nAmount due 0.00";
+
+	it("separates freight from merchandise and includes the tariff once across a page break", () => {
+		const layout = layoutOf(
+			...layoutFromText(prefix).pages,
+			...layoutFromText(`Invoice No 1000000001\n${summary}\n${footer}`).pages,
+		);
+		const result = extractFields(layout);
+		expect(result.warnings).toEqual([]);
+		expect(isConfidentExtraction(result)).toBe(true);
+		expect(result.alternateOrderId).toBe("WEB-SO00000100");
+		expect(extractionToParsedOrder(result, {})).toMatchObject({
+			externalOrderId: "10000001",
+			orderDate: "2026-05-12",
+			currency: "USD",
+			subtotalMinor: 2600,
+			shippingMinor: 500,
+			taxMinor: 248,
+			totalMinor: 3348,
+			items: [
+				{
+					title: "TEST-001 Example · Test component for a controller",
+					sku: "TEST-001",
+					quantity: 2,
+					unitPriceMinor: 1225,
+					totalMinor: 2450,
+				},
+				{ title: "Customs tariff charge", quantity: 1, totalMinor: 150 },
+			],
+		});
+	});
+	it("holds changes to quantity, invoice totals or order identity for review", () => {
+		const invoice = `${prefix} ${footer}`;
+		expect(isConfidentExtraction(extractFields(layoutFromText(invoice)))).toBe(
+			true,
+		);
+		for (const modified of [
+			invoice.replace("2 12.25", "3 12.25"),
+			invoice.replace("Total 2.48", "Total 9.99"),
+			invoice.replace("10000001 /", "/"),
+			invoice.replace("5.00 1.50", "6.00 0.50"),
+		]) {
+			const result = extractFields(layoutFromText(modified));
+			expect(isConfidentExtraction(result)).toBe(false);
+			expect(result.warnings.length).toBeGreaterThan(0);
+		}
+	});
+});

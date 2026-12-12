@@ -8,9 +8,10 @@
  * Generic orders are keyed per merchant: orderUrl `upload://<merchant-slug>/`
  * makes the ingest step store external ids as "<merchant-slug>:<order #>".
  */
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne, or } from "drizzle-orm";
 import { db } from "#/db";
-import { documents } from "#/features/ledger/schema";
+import { linkedDocumentForOrder } from "#/features/ledger/attachment-scope";
+import { documents, orders } from "#/features/ledger/schema";
 import type { CaptureRow, KindParseOutcome } from "../types";
 import { analyzeDocumentCapture } from "./analyze.server";
 import {
@@ -20,7 +21,7 @@ import {
 } from "./fields";
 
 export const DOCUMENT_PARSER_ID = "document";
-export const DOCUMENT_PARSER_VERSION = 2;
+export const DOCUMENT_PARSER_VERSION = 3;
 export const NEEDS_REVIEW = "needs review";
 
 const outcome = (result: KindParseOutcome["result"]): KindParseOutcome => ({
@@ -79,6 +80,29 @@ export async function parseDocumentCapture(
 			);
 			key = genericOrderKey(order.orderUrl, order.externalOrderId);
 		}
+		// Re-uploading an email attachment may derive a different generic host.
+		// Never turn an already linked document into a second order.
+		const [conflict] = await db
+			.select({ id: orders.id })
+			.from(documents)
+			.innerJoin(orders, linkedDocumentForOrder(capture.ownerId, orders.id))
+			.where(
+				and(
+					eq(documents.id, capture.documentId),
+					eq(documents.ownerId, capture.ownerId),
+					eq(orders.ownerId, capture.ownerId),
+					or(
+						ne(orders.source, capture.source),
+						ne(orders.externalOrderId, key),
+					),
+				),
+			)
+			.limit(1);
+		if (conflict)
+			return outcome({
+				outcome: "no_orders",
+				reason: `${NEEDS_REVIEW}: document already linked to another order`,
+			});
 		await db
 			.update(documents)
 			.set({ source: capture.source, externalOrderId: key })

@@ -67,6 +67,8 @@ export function readExtraction(value: unknown): DocumentExtraction | null {
 		items: Array.isArray(e.items) ? e.items : [],
 		aiUsed: Boolean(e.aiUsed),
 		templateId: e.templateId,
+		layoutId: e.layoutId,
+		alternateOrderId: e.alternateOrderId,
 		warnings: Array.isArray(e.warnings) ? e.warnings : [],
 	};
 }
@@ -208,6 +210,8 @@ export async function extractForCapture(
 ): Promise<DocumentExtraction> {
 	const knownStore = capture.source !== "generic";
 	const extraction = extractFields(layout);
+	// Preserve the verified layout or its review hold when generic templates or AI are enabled.
+	if (extraction.layoutId) return extraction;
 	if (knownStore)
 		extraction.fields.merchantName = {
 			value: storeLabel(capture.source),
@@ -283,10 +287,16 @@ async function loadDocument(ownerId: string, documentId: string) {
  * needed), runs extraction and persists both on the capture.
  *
  * `ocr: "force"` re-extracts from the document even when text exists.
+ * `persist: false` analyzes an attachment without replacing the email payload.
  */
 export async function analyzeDocumentCapture(
 	capture: CaptureRow,
-	options: { ocr?: "auto" | "force"; useAi?: boolean; budgetMs?: number } = {},
+	options: {
+		ocr?: "auto" | "force";
+		useAi?: boolean;
+		budgetMs?: number;
+		persist?: boolean;
+	} = {},
 ): Promise<DocumentAnalysis> {
 	const body = bodyObject(capture.bodyJson);
 	let layout = options.ocr === "force" ? null : readLayout(body);
@@ -328,6 +338,7 @@ export async function analyzeDocumentCapture(
 		useAi: options.useAi,
 	});
 	extraction.warnings.push(...warnings);
+	if (options.persist === false) return { layout, extraction, text };
 
 	const next = {
 		...body,
@@ -344,6 +355,8 @@ export async function analyzeDocumentCapture(
 				? { bodyText: text.slice(0, 500_000) }
 				: {}),
 		})
-		.where(eq(captures.id, capture.id));
+		.where(
+			and(eq(captures.id, capture.id), eq(captures.ownerId, capture.ownerId)),
+		);
 	return { layout, extraction, text };
 }

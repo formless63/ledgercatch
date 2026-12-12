@@ -45,6 +45,7 @@ describe("PDF text extraction", () => {
 		expect(fields.externalOrderId?.value).toBe("FT-55120");
 		expect(fields.orderDate?.value).toBe("2026-02-01");
 		expect(fields.total?.value).toBe("43.20");
+		expect(fields.currency?.value).toBe("USD");
 		expect(fields.merchantName?.value).toBe("Fabrikam Tools");
 		expect(textOfRefs(layout, fields.total?.refs ?? [])).toBe("$43.20");
 	});

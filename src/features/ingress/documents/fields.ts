@@ -13,6 +13,7 @@ import {
 } from "#/features/parsing/money";
 import { extractLast4 } from "#/features/parsing/text";
 import type { ParsedItem, ParsedOrder } from "#/features/parsing/types";
+import { extractArrowInvoice } from "./arrow";
 import {
 	type BBox,
 	buildLines,
@@ -59,6 +60,7 @@ export type FieldGuess = {
 };
 
 export type ItemGuess = {
+	sku?: string;
 	title: string;
 	quantity: string;
 	unitPrice?: string;
@@ -67,6 +69,8 @@ export type ItemGuess = {
 };
 
 export type DocumentExtraction = {
+	layoutId?: "arrow-usd";
+	alternateOrderId?: string;
 	version: 1;
 	fields: Partial<Record<FieldKey, FieldGuess>>;
 	items: ItemGuess[];
@@ -834,8 +838,17 @@ export function extractFields(
 	options: ExtractOptions = {},
 ): DocumentExtraction {
 	const lines = buildLines(layout);
+	const invoice = extractArrowInvoice(lines);
+	if (invoice) return invoice;
 	const fullText = lines.map((l) => l.text).join("\n");
-	const detected = detectCurrency(fullText, options.currency);
+	// A reference such as FT-55120 can look like a currency marker (Ft).
+	const order = pickBest(orderNumberCandidates(lines));
+	const detected = detectCurrency(
+		order && /[a-z]-\d/i.test(order.value)
+			? fullText.replaceAll(order.value, "")
+			: fullText,
+		options.currency,
+	);
 	const currency = normalizeCurrencyCode(options.currency) ?? detected;
 	const dayFirst =
 		options.dayFirst ??
@@ -896,7 +909,6 @@ export function extractFields(
 		};
 	}
 
-	const order = pickBest(orderNumberCandidates(lines));
 	if (order)
 		fields.externalOrderId = {
 			value: order.value,
@@ -1194,6 +1206,7 @@ export function extractionToParsedOrder(
 		const quantity = Number.parseFloat(item.quantity) || 1;
 		return {
 			title: item.title,
+			sku: item.sku,
 			quantity,
 			unitPriceMinor: decimalToMinor(item.unitPrice, currency),
 			totalMinor: decimalToMinor(item.total, currency),
