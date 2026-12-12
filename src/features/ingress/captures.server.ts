@@ -86,7 +86,8 @@ export async function createServerCapture(
 					eq(captures.sourceRef, input.sourceRef),
 				),
 			);
-		return { captureId: row?.id ?? id, created: false };
+		if (!row) throw new Error("Capture storage could not be verified");
+		return { captureId: row.id, created: false };
 	}
 	return { captureId: id, created: true };
 }

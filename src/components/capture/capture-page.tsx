@@ -15,9 +15,11 @@ import {
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { STORE_META } from "#/components/app/format";
+import { hasLegacyQueue } from "#/features/capture/idb-store";
 import { prepareFile } from "#/features/capture/image";
 import type { CaptureMeta } from "#/features/capture/queue";
 import { useBootstrap } from "#/features/ledger/hooks";
+import { authClient } from "#/lib/auth-client";
 import { cn } from "#/lib/utils";
 import { STORE_IDS, type StoreId } from "#/shared/capture";
 import { QueueList } from "./queue-list";
@@ -31,17 +33,41 @@ const MAX_PDF_BYTES = 25 * 1024 * 1024;
 export const touchInput =
 	"h-11 w-full rounded-md border border-input bg-background px-3 text-base outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring disabled:opacity-50";
 
-export function CapturePage({
-	shared,
-	sharedFailed,
-	onSharedHandled,
-}: {
+type CaptureProps = {
 	shared: string[];
 	sharedFailed: number | undefined;
 	onSharedHandled: () => void;
-}) {
-	const { queue, snapshot } = useCaptureQueue();
+};
+
+export function CapturePage(props: CaptureProps) {
+	const session = authClient.useSession();
+	const ownerId = session.data?.user.id;
+	if (!ownerId || session.error)
+		return (
+			<p className="p-4">
+				{session.isPending
+					? "Checking account…"
+					: "Sign in to access your queued receipts."}
+			</p>
+		);
+	return <OwnerCapture key={ownerId} ownerId={ownerId} {...props} />;
+}
+
+function OwnerCapture({
+	ownerId,
+	shared,
+	sharedFailed,
+	onSharedHandled,
+}: CaptureProps & { ownerId: string }) {
+	const { queue, snapshot } = useCaptureQueue(ownerId);
 	const online = useOnline();
+	const [legacy, setLegacy] = useState(false);
+	useEffect(() => {
+		if (typeof indexedDB !== "undefined")
+			void hasLegacyQueue(indexedDB)
+				.then(setLegacy)
+				.catch(() => {});
+	}, []);
 	const { activeEntities } = useBootstrap();
 	const camera = useRef<HTMLInputElement>(null);
 	const chooser = useRef<HTMLInputElement>(null);
@@ -115,7 +141,11 @@ export function CapturePage({
 			setNote("");
 			const summary = await queue.flush();
 			if (summary.skipped === "offline")
-				toast.message("Offline — saved on this device, will upload later");
+				toast.message(
+					queue.getSnapshot().persistent
+						? "Offline — saved on this device, will upload later"
+						: "Offline — keep this page open until uploads finish",
+				);
 		} catch (error) {
 			toast.error(
 				error instanceof Error ? error.message : "Could not add files",
@@ -278,6 +308,13 @@ export function CapturePage({
 				</div>
 			</details>
 
+			{legacy && (
+				<p className="rounded-lg border p-3 text-xs">
+					Older uploads on this device have no verified account. They stay on
+					this device, hidden and paused. Check Documents and resubmit any
+					missing originals before clearing browser storage.
+				</p>
+			)}
 			{!snapshot.persistent && (
 				<p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[13px] text-amber-700 dark:text-amber-300">
 					This browser is not keeping an offline copy (private mode or storage
@@ -286,8 +323,8 @@ export function CapturePage({
 			)}
 			{snapshot.authRequired && (
 				<p className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-[13px] text-red-700 dark:text-red-300">
-					Your session expired. Sign in again in another tab, then tap Retry —
-					queued photos are kept on this device.
+					Sign back into the original account and tap Retry — queued photos are
+					kept on this device.
 				</p>
 			)}
 

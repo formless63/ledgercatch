@@ -111,8 +111,8 @@ describe("Paperless helpers", () => {
 		expect(q.startsWith("/api/documents/?")).toBe(true);
 		expect(params.get("tags__name__iexact")).toBe("order");
 		expect(params.get("correspondent__name__icontains")).toBe("Digi");
-		expect(params.get("modified__gt")).toBe("2026-09-01T00:00:00Z");
-		expect(params.get("ordering")).toBe("modified");
+		expect(params.get("modified__gt")).toBe("2026-08-31T23:59:59.999Z");
+		expect(params.get("ordering")).toBe("modified,id");
 	});
 	it("keeps only path and query of DRF next links", () => {
 		expect(

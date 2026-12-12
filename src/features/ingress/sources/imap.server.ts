@@ -3,8 +3,8 @@
  * captures (ingestRawEmail). Point it at a dedicated folder/label (e.g. a
  * Gmail label filled by a filter) or a whole inbox with a sender allowlist.
  *
- * Cursor: { uidValidity, lastUid, failedUid?, failedAttempts? }. A message
- * that keeps failing is skipped after 3 polls so it cannot block the queue.
+ * Cursor: { uidValidity, lastUid, failedUid?, failedAttempts? }. Leave an
+ * uncommitted message unread and retry its UID on the next poll.
  */
 import { ImapFlow } from "imapflow";
 import { z } from "zod";
@@ -15,7 +15,6 @@ import { MAX_EMAIL_BYTES } from "../email/mime.server";
 import type { IngressSourceRow, SourceModule } from "../types";
 
 const MAX_PER_POLL = 50;
-const MAX_FAILED_ATTEMPTS = 3;
 
 const boolish = z.preprocess(
 	(v) => (typeof v === "string" ? v === "true" || v === "on" || v === "1" : v),
@@ -215,20 +214,11 @@ async function pollImap(source: IngressSourceRow) {
 					);
 					if (result.created) created++;
 					else duplicates++;
-				} catch (error) {
-					const message =
-						error instanceof Error ? error.message : String(error);
-					const attempts =
+				} catch {
+					failure = { uid, message: "Message not stored. Retrying next poll." };
+					failedAttempts =
 						prev.failedUid === uid ? (prev.failedAttempts ?? 0) + 1 : 1;
-					if (attempts < MAX_FAILED_ATTEMPTS) {
-						// Stop here; retry this UID next poll.
-						failure = { uid, message };
-						failedAttempts = attempts;
-						break;
-					}
-					skipped++;
-					cursorUid = uid;
-					continue;
+					break;
 				}
 				cursorUid = uid;
 				if (config.markSeen)
@@ -246,7 +236,7 @@ async function pollImap(source: IngressSourceRow) {
 				skipped ? `${skipped} skipped` : "",
 				pending > uids.length ? `${pending - uids.length} more queued` : "",
 				failure
-					? `UID ${failure.uid} failed (attempt ${failedAttempts}/${MAX_FAILED_ATTEMPTS}): ${failure.message}`
+					? `UID ${failure.uid} failed (attempt ${failedAttempts}): ${failure.message}`
 					: "",
 			].filter(Boolean);
 			return {

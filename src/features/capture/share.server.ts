@@ -63,7 +63,10 @@ export async function handleShareTarget(request: Request) {
 	const cookie = request.headers.get("cookie");
 	const inner = new Request(new URL("/api/import/document", request.url), {
 		method: "POST",
-		headers: cookie ? { cookie } : {},
+		headers: {
+			cookie: cookie ?? "",
+			"X-Capture-Owner": encodeURIComponent(session.user.id),
+		},
 		body: forwarded,
 	});
 	const { uploadImportDocuments } = await import(

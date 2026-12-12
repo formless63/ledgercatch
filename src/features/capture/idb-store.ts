@@ -4,7 +4,8 @@
  */
 import { memoryStore, type QueueItem, type QueueStore } from "./queue";
 
-const DB_NAME = "ledgercatch-capture";
+// Leave the legacy, unbound queue untouched. It cannot be attributed safely.
+const DB_NAME = "ledgercatch-capture-owner:";
 const DB_VERSION = 1;
 const STORE = "queue";
 
@@ -15,9 +16,9 @@ function promisify<T>(request: IDBRequest<T>) {
 	});
 }
 
-function openDb(factory: IDBFactory) {
+function openDb(factory: IDBFactory, ownerId: string) {
 	return new Promise<IDBDatabase>((resolve, reject) => {
-		const request = factory.open(DB_NAME, DB_VERSION);
+		const request = factory.open(DB_NAME + ownerId, DB_VERSION);
 		request.onupgradeneeded = () => {
 			const db = request.result;
 			if (!db.objectStoreNames.contains(STORE))
@@ -34,10 +35,10 @@ function openDb(factory: IDBFactory) {
 	});
 }
 
-export function idbStore(factory: IDBFactory): QueueStore {
+export function idbStore(factory: IDBFactory, ownerId: string): QueueStore {
 	let dbPromise: Promise<IDBDatabase> | null = null;
 	const db = () => {
-		dbPromise ??= openDb(factory).catch((error) => {
+		dbPromise ??= openDb(factory, ownerId).catch((error) => {
 			dbPromise = null;
 			throw error;
 		});
@@ -69,16 +70,37 @@ export function idbStore(factory: IDBFactory): QueueStore {
 }
 
 /** IndexedDB when usable (probed), otherwise a non-persistent memory store. */
-export async function openQueueStore(): Promise<{
+export async function openQueueStore(ownerId: string): Promise<{
 	store: QueueStore;
 	persistent: boolean;
 }> {
 	try {
 		if (typeof indexedDB === "undefined") throw new Error("No IndexedDB");
-		const store = idbStore(indexedDB);
+		const store = idbStore(indexedDB, ownerId);
 		await store.list();
 		return { store, persistent: true };
 	} catch {
 		return { store: memoryStore(), persistent: false };
+	}
+}
+
+/** Count only. Never deserialize an unowned receipt into a signed-in page. */
+export async function hasLegacyQueue(factory: IDBFactory) {
+	const legacy = "ledgercatch-capture";
+	if (
+		factory.databases &&
+		!(await factory.databases()).some((db) => db.name === legacy)
+	)
+		return false;
+	const request = factory.open(legacy);
+	request.onupgradeneeded = () => request.transaction?.abort();
+	const db = await promisify(request);
+	try {
+		return (
+			db.objectStoreNames.contains(STORE) &&
+			(await promisify(db.transaction(STORE).objectStore(STORE).count())) > 0
+		);
+	} finally {
+		db.close();
 	}
 }

@@ -20,7 +20,7 @@ import {
 } from "./fields";
 
 export const DOCUMENT_PARSER_ID = "document";
-export const DOCUMENT_PARSER_VERSION = 1;
+export const DOCUMENT_PARSER_VERSION = 2;
 export const NEEDS_REVIEW = "needs review";
 
 const outcome = (result: KindParseOutcome["result"]): KindParseOutcome => ({

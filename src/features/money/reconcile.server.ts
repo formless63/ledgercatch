@@ -29,6 +29,7 @@ import {
 
 import { addDays, convertMinorWithRate, minorToDecimal } from "./fx";
 import { ensureFxRates, loadRateTable } from "./fx.server";
+import type { ReviewedMatches } from "./inputs";
 import {
 	type Converter,
 	type MatchOrder,
@@ -270,20 +271,6 @@ export async function runReconciliation(
 
 /* ───────────────────────── decisions ───────────────────────── */
 
-async function ownedMatch(ownerId: string, matchId: string) {
-	const [row] = await db
-		.select()
-		.from(transactionMatches)
-		.where(
-			and(
-				eq(transactionMatches.id, matchId),
-				eq(transactionMatches.ownerId, ownerId),
-			),
-		);
-	if (!row) throw new Error("NOT_FOUND");
-	return row;
-}
-
 /** Recomputes the open/matched status of transactions from their matches. */
 async function refreshTransactionStatus(
 	tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
@@ -295,8 +282,8 @@ async function refreshTransactionStatus(
 		.update(statementTransactions)
 		.set({
 			status: sql`case
-				when exists (select 1 from ${transactionMatches} m where m.transaction_id = ${statementTransactions.id} and m.status = 'confirmed') then 'matched'
-				when exists (select 1 from ${transactionMatches} m where m.transaction_id = ${statementTransactions.id} and m.status = 'suggested') then 'suggested'
+				when exists (select 1 from ${transactionMatches} m where m.owner_id = ${ownerId} and m.transaction_id = ${statementTransactions.id} and m.status = 'confirmed') then 'matched'
+				when exists (select 1 from ${transactionMatches} m where m.owner_id = ${ownerId} and m.transaction_id = ${statementTransactions.id} and m.status = 'suggested') then 'suggested'
 				else 'unmatched' end`,
 			updatedAt: new Date(),
 		})
@@ -309,152 +296,150 @@ async function refreshTransactionStatus(
 		);
 }
 
-export async function confirmMatchesForOwner(
+// PostgreSQL tuple versions change on every update, including edits within the
+// same millisecond. Include both sides of the match and the proposal itself.
+const reviewFields = {
+	id: transactionMatches.id,
+	groupKey: transactionMatches.groupKey,
+	version: sql<string>`concat_ws('.', "transaction_matches".xmin, "statement_transactions".xmin, "orders".xmin)`,
+	groupSize: sql<number>`case when "transaction_matches"."group_key" is null then 1 else (
+ select count(*)::int from transaction_matches member
+ where member.owner_id="transaction_matches"."owner_id"
+ and member.order_id="transaction_matches"."order_id"
+ and member.status="transaction_matches"."status"
+ and member.group_key="transaction_matches"."group_key") end`,
+};
+
+async function decideMatchesForOwner(
 	ownerId: string,
-	matchIds: string[],
+	input: ReviewedMatches,
+	decision: "confirmed" | "rejected" | "undo",
 ) {
-	let confirmed = 0;
-	for (const matchId of matchIds) {
-		const match = await ownedMatch(ownerId, matchId).catch(() => null);
-		if (!match || match.status !== "suggested") continue;
-		await db.transaction(async (tx) => {
-			const group = match.groupKey
-				? await tx
-						.select({
-							id: transactionMatches.id,
-							transactionId: transactionMatches.transactionId,
-						})
+	const expected = new Map(input.matches.map((m) => [m.id, m.version]));
+	const stale = () =>
+		new Error(
+			"Matches changed or the split is incomplete. Refresh and review the full group.",
+		);
+	if (!expected.size || expected.size !== input.matches.length) throw stale();
+	const ids = [...expected.keys()];
+	const undo = decision === "undo";
+	return db.transaction(
+		async (tx) => {
+			const rows = await tx
+				.select({
+					...reviewFields,
+					transactionId: statementTransactions.id,
+					orderId: orders.id,
+					kind: transactionMatches.kind,
+				})
+				.from(transactionMatches)
+				.innerJoin(
+					statementTransactions,
+					eq(statementTransactions.id, transactionMatches.transactionId),
+				)
+				.innerJoin(orders, eq(orders.id, transactionMatches.orderId))
+				.where(
+					and(
+						eq(transactionMatches.ownerId, ownerId),
+						eq(orders.ownerId, ownerId),
+						eq(statementTransactions.ownerId, ownerId),
+						eq(transactionMatches.status, undo ? "confirmed" : "suggested"),
+						eq(statementTransactions.status, undo ? "matched" : "suggested"),
+						inArray(transactionMatches.id, ids),
+						input.paymentMethodId
+							? eq(statementTransactions.paymentMethodId, input.paymentMethodId)
+							: undefined,
+						input.minScore != null
+							? gte(transactionMatches.score, input.minScore)
+							: undefined,
+						undo ? undefined : ne(orders.reviewState, "ignored"),
+					),
+				)
+				.orderBy(asc(transactionMatches.id))
+				.for("update");
+			if (rows.length !== ids.length) throw stale();
+			const transactionIds = rows.map((row) => row.transactionId);
+			if (new Set(transactionIds).size !== rows.length) throw stale();
+			const chargeOrders = new Map<string, string>();
+			for (const row of rows) {
+				if (expected.get(row.id) !== row.version) throw stale();
+				if (
+					row.groupKey &&
+					rows.filter(
+						(other) =>
+							other.groupKey === row.groupKey && other.orderId === row.orderId,
+					).length !== row.groupSize
+				)
+					throw stale();
+				if (
+					row.kind === "split" &&
+					(!row.groupKey || row.groupSize < 2) &&
+					!undo
+				)
+					throw stale();
+				if (row.kind !== "refund") {
+					const group = row.groupKey ?? row.id;
+					if (
+						chargeOrders.has(row.orderId) &&
+						chargeOrders.get(row.orderId) !== group
+					)
+						throw stale();
+					chargeOrders.set(row.orderId, group);
+				}
+			}
+			const scope = and(
+				eq(transactionMatches.ownerId, ownerId),
+				inArray(transactionMatches.id, ids),
+			);
+			if (undo) await tx.delete(transactionMatches).where(scope);
+			else {
+				if (decision === "confirmed") {
+					const orderIds = [...chargeOrders.keys()];
+					const [conflict] = await tx
+						.select({ id: transactionMatches.id })
 						.from(transactionMatches)
 						.where(
 							and(
 								eq(transactionMatches.ownerId, ownerId),
-								eq(transactionMatches.groupKey, match.groupKey),
-								eq(transactionMatches.orderId, match.orderId),
-								eq(transactionMatches.status, "suggested"),
+								eq(transactionMatches.status, "confirmed"),
+								or(
+									inArray(transactionMatches.transactionId, transactionIds),
+									orderIds.length
+										? and(
+												inArray(transactionMatches.orderId, orderIds),
+												ne(transactionMatches.kind, "refund"),
+											)
+										: undefined,
+								),
 							),
 						)
-				: [{ id: match.id, transactionId: match.transactionId }];
-			const transactionIds = group.map((row) => row.transactionId);
-			await tx
-				.update(transactionMatches)
-				.set({ status: "confirmed", decidedAt: new Date() })
-				.where(
-					inArray(
-						transactionMatches.id,
-						group.map((row) => row.id),
-					),
-				);
-			// The transactions are spoken for; other suggestions for them go away.
-			await tx
-				.delete(transactionMatches)
-				.where(
-					and(
-						eq(transactionMatches.ownerId, ownerId),
-						eq(transactionMatches.status, "suggested"),
-						inArray(transactionMatches.transactionId, transactionIds),
-					),
-				);
-			// The order's charge is found; competing charge suggestions go away.
-			const others =
-				match.kind === "refund"
-					? []
-					: await tx
-							.delete(transactionMatches)
-							.where(
-								and(
-									eq(transactionMatches.ownerId, ownerId),
-									eq(transactionMatches.status, "suggested"),
-									eq(transactionMatches.orderId, match.orderId),
-									ne(transactionMatches.kind, "refund"),
-								),
-							)
-							.returning({ transactionId: transactionMatches.transactionId });
-			await refreshTransactionStatus(tx, ownerId, [
-				...transactionIds,
-				...others.map((row) => row.transactionId),
-			]);
-			confirmed += group.length;
-		});
-	}
-	return { confirmed };
-}
-
-/** Confirms every suggestion at or above `minScore`. */
-export async function confirmAllAboveForOwner(
-	ownerId: string,
-	minScore: number,
-) {
-	const rows = await db
-		.select({ id: transactionMatches.id })
-		.from(transactionMatches)
-		.where(
-			and(
-				eq(transactionMatches.ownerId, ownerId),
-				eq(transactionMatches.status, "suggested"),
-				gte(transactionMatches.score, minScore),
-			),
-		)
-		.orderBy(desc(transactionMatches.score));
-	return confirmMatchesForOwner(
-		ownerId,
-		rows.map((row) => row.id),
+						.limit(1);
+					if (conflict) throw stale();
+				}
+				await tx
+					.update(transactionMatches)
+					.set({ status: decision, decidedAt: new Date() })
+					.where(scope);
+			}
+			await refreshTransactionStatus(tx, ownerId, transactionIds);
+			return {
+				confirmed: decision === "confirmed" ? rows.length : 0,
+				changed: rows.length,
+			};
+		},
+		{ isolationLevel: "serializable" },
 	);
 }
-
-export async function rejectMatchForOwner(ownerId: string, matchId: string) {
-	const match = await ownedMatch(ownerId, matchId);
-	await db.transaction(async (tx) => {
-		const updated = await tx
-			.update(transactionMatches)
-			.set({ status: "rejected", decidedAt: new Date() })
-			.where(
-				and(
-					eq(transactionMatches.ownerId, ownerId),
-					match.groupKey
-						? and(
-								eq(transactionMatches.groupKey, match.groupKey),
-								eq(transactionMatches.orderId, match.orderId),
-							)
-						: eq(transactionMatches.id, match.id),
-				),
-			)
-			.returning({ transactionId: transactionMatches.transactionId });
-		await refreshTransactionStatus(
-			tx,
-			ownerId,
-			updated.map((row) => row.transactionId),
-		);
-	});
-	return { ok: true };
-}
-
-/** Undo: drops confirmed matches of a transaction and reopens it. */
-export async function unmatchTransactionForOwner(
+export const confirmMatchesForOwner = (
 	ownerId: string,
-	transactionId: string,
-) {
-	await db.transaction(async (tx) => {
-		await tx
-			.delete(transactionMatches)
-			.where(
-				and(
-					eq(transactionMatches.ownerId, ownerId),
-					eq(transactionMatches.transactionId, transactionId),
-					inArray(transactionMatches.status, ["confirmed", "suggested"]),
-				),
-			);
-		await tx
-			.update(statementTransactions)
-			.set({ status: "unmatched", updatedAt: new Date() })
-			.where(
-				and(
-					eq(statementTransactions.ownerId, ownerId),
-					eq(statementTransactions.id, transactionId),
-				),
-			);
-	});
-	return runReconciliation(ownerId);
-}
+	input: ReviewedMatches,
+) => decideMatchesForOwner(ownerId, input, "confirmed");
+export const rejectMatchForOwner = (ownerId: string, input: ReviewedMatches) =>
+	decideMatchesForOwner(ownerId, input, "rejected");
+export const unmatchTransactionForOwner = (
+	ownerId: string,
+	input: ReviewedMatches,
+) => decideMatchesForOwner(ownerId, input, "undo");
 
 /** "Not a purchase" (ignored) or back to open. */
 export async function setTransactionsIgnoredForOwner(
@@ -633,9 +618,8 @@ export async function getReconcileDataForOwner(
 				),
 			db
 				.select({
-					id: transactionMatches.id,
+					...reviewFields,
 					kind: transactionMatches.kind,
-					groupKey: transactionMatches.groupKey,
 					score: transactionMatches.score,
 					reasons: transactionMatches.reasons,
 					transactionId: statementTransactions.id,
@@ -662,6 +646,10 @@ export async function getReconcileDataForOwner(
 				.innerJoin(orders, eq(orders.id, transactionMatches.orderId))
 				.where(
 					and(
+						eq(statementTransactions.ownerId, ownerId),
+						eq(orders.ownerId, ownerId),
+						ne(orders.reviewState, "ignored"),
+						eq(statementTransactions.status, "suggested"),
 						eq(transactionMatches.ownerId, ownerId),
 						eq(transactionMatches.status, "suggested"),
 						...cardFilter,
@@ -773,6 +761,7 @@ export async function getReconcileDataForOwner(
 								.from(transactionMatches)
 								.where(
 									and(
+										eq(transactionMatches.ownerId, ownerId),
 										eq(transactionMatches.orderId, orders.id),
 										inArray(transactionMatches.status, [
 											"suggested",
@@ -805,7 +794,7 @@ export async function getReconcileDataForOwner(
 
 	const confirmed = await db
 		.select({
-			id: transactionMatches.id,
+			...reviewFields,
 			kind: transactionMatches.kind,
 			decidedAt: transactionMatches.decidedAt,
 			transactionId: statementTransactions.id,
@@ -825,6 +814,8 @@ export async function getReconcileDataForOwner(
 		.innerJoin(orders, eq(orders.id, transactionMatches.orderId))
 		.where(
 			and(
+				eq(statementTransactions.ownerId, ownerId),
+				eq(orders.ownerId, ownerId),
 				eq(transactionMatches.ownerId, ownerId),
 				eq(transactionMatches.status, "confirmed"),
 				...cardFilter,

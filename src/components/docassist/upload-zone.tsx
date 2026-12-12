@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { STORE_META } from "#/components/app/format";
 import { Select } from "#/components/app/primitives";
 import type { UploadResult } from "#/features/ingress/documents/upload-http.server";
+import { authClient } from "#/lib/auth-client";
 import { cn } from "#/lib/utils";
 import { STORE_IDS } from "#/shared/capture";
 
@@ -17,6 +18,7 @@ export function UploadZone({
 }: {
 	onUploaded: (results: UploadResult[]) => void;
 }) {
+	const ownerId = authClient.useSession().data?.user.id;
 	const input = useRef<HTMLInputElement>(null);
 	const [over, setOver] = useState(false);
 	const [busy, setBusy] = useState(false);
@@ -24,6 +26,10 @@ export function UploadZone({
 	const [source, setSource] = useState("generic");
 
 	async function upload(files: File[]) {
+		if (!ownerId) {
+			toast.error("Sign in before uploading.");
+			return;
+		}
 		const valid = files.filter((f) => f.size > 0 && f.size <= MAX_BYTES);
 		if (valid.length < files.length)
 			toast.error("Files over 25 MB were skipped");
@@ -39,6 +45,7 @@ export function UploadZone({
 				form.append("source", source);
 				const response = await fetch("/api/import/document", {
 					method: "POST",
+					headers: { "X-Capture-Owner": encodeURIComponent(ownerId) },
 					body: form,
 					credentials: "same-origin",
 				});
@@ -77,7 +84,7 @@ export function UploadZone({
 		<div className="flex flex-col gap-1.5">
 			<button
 				type="button"
-				disabled={busy}
+				disabled={busy || !ownerId}
 				onClick={() => input.current?.click()}
 				onDragOver={(event) => {
 					event.preventDefault();

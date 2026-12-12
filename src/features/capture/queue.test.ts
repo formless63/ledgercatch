@@ -118,6 +118,19 @@ describe("pure helpers", () => {
 			type: "retry",
 			auth: true,
 		});
+		expect(
+			classifyResponse(503, {
+				results: [{ ok: false, error: "Storage offline" }],
+			}).type,
+		).toBe("retry");
+		expect(classifyResponse(409, null)).toMatchObject({
+			auth: true,
+			type: "retry",
+		});
+		expect(
+			classifyResponse(201, { results: [{ ok: true, captureId: "partial" }] })
+				.type,
+		).toBe("retry");
 		expect(classifyResponse(503, null).type).toBe("retry");
 		expect(classifyResponse(413, { error: "Upload too large" }).type).toBe(
 			"rejected",

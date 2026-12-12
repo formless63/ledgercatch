@@ -6,10 +6,11 @@
  * API: Token auth (`Authorization: Token …`), DRF pagination
  * ({count,next,results}), filters `tags__name__iexact`,
  * `document_type__name__iexact`, `correspondent__name__icontains`,
- * `modified__gt`, `ordering=modified`; original file at
+ * `modified__gt`, `ordering=modified,id`; original file at
  * `/api/documents/{id}/download/?original=true`; upload at
  * `/api/documents/post_document/` (multipart, returns a task UUID).
  */
+import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { db } from "#/db";
 import { decryptSecret } from "#/features/connectors/crypto.server";
@@ -189,8 +190,12 @@ export function documentsQuery(
 		params.set("document_type__name__iexact", config.documentType);
 	if (config.correspondentFilter)
 		params.set("correspondent__name__icontains", config.correspondentFilter);
-	if (modifiedAfter) params.set("modified__gt", modifiedAfter);
-	params.set("ordering", "modified");
+	if (modifiedAfter)
+		params.set(
+			"modified__gt",
+			new Date(Date.parse(modifiedAfter) - 1).toISOString(),
+		);
+	params.set("ordering", "modified,id");
 	params.set("page_size", String(PAGE_SIZE));
 	return `/api/documents/?${params}`;
 }
@@ -208,26 +213,43 @@ function fileNameOf(doc: PaperlessDocument, res: Response): string {
 	return doc.original_file_name || `${doc.title || `paperless-${doc.id}`}.pdf`;
 }
 
+async function readOriginal(res: Response) {
+	const reader = res.body?.getReader();
+	if (!reader) throw new Error("Empty document response");
+	let size = 0;
+	const chunks: Uint8Array[] = [];
+	if (Number(res.headers.get("content-length")) <= MAX_DOCUMENT_BYTES) {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) {
+				if (!size) throw new Error("Empty document");
+				return Buffer.concat(chunks, size);
+			}
+			size += value.length;
+			if (size > MAX_DOCUMENT_BYTES) break;
+			chunks.push(value);
+		}
+	}
+	await reader.cancel().catch(() => {});
+	return null;
+}
+
 async function downloadOriginal(
 	c: Client,
 	doc: PaperlessDocument,
-): Promise<{ bytes: Uint8Array; contentType: string; fileName: string }> {
+): Promise<{
+	bytes: Uint8Array;
+	contentType: string;
+	fileName: string;
+} | null> {
 	const res = await c.request(
 		`/api/documents/${doc.id}/download/?original=true`,
 		{
 			headers: { Accept: "*/*" },
 		},
 	);
-	const declared = Number(res.headers.get("content-length") ?? 0);
-	if (declared > MAX_DOCUMENT_BYTES)
-		throw new Error(
-			`document ${doc.id} is larger than ${MAX_DOCUMENT_BYTES} bytes`,
-		);
-	const bytes = new Uint8Array(await res.arrayBuffer());
-	if (bytes.byteLength > MAX_DOCUMENT_BYTES)
-		throw new Error(
-			`document ${doc.id} is larger than ${MAX_DOCUMENT_BYTES} bytes`,
-		);
+	const bytes = await readOriginal(res);
+	if (!bytes) return null;
 	return {
 		bytes,
 		contentType:
@@ -263,6 +285,37 @@ async function importDocument(
 	});
 	const detailsUrl = `${c.baseUrl}/documents/${doc.id}/details`;
 	const file = await downloadOriginal(c, doc);
+	const revision = createHash("sha256")
+		.update(
+			JSON.stringify([
+				doc.title,
+				doc.content,
+				doc.created ?? doc.created_date,
+				correspondent,
+				documentType,
+				[...(doc.tags ?? [])].sort((a, b) => a - b),
+				file?.contentType,
+				file?.fileName,
+				file ? null : doc.modified,
+			]),
+		)
+		.update(file?.bytes ?? "")
+		.digest("hex");
+	const sourceRef = `${c.baseUrl}#${doc.id}:${revision}`;
+	if (!file)
+		return createServerCapture({
+			ownerId: source.ownerId,
+			channel: "paperless",
+			sourceRef,
+			kind: "document",
+			source: store,
+			pageUrl: detailsUrl,
+			pageTitle: doc.title ?? "",
+			note: "Original exceeds the 25 MB upload limit. Review it in Paperless.",
+			bodyJson: {
+				paperless: { id: doc.id, modified: doc.modified, oversized: true },
+			},
+		});
 	const stored = await storeDocument({
 		ownerId: source.ownerId,
 		bytes: file.bytes,
@@ -275,7 +328,7 @@ async function importDocument(
 	return createServerCapture({
 		ownerId: source.ownerId,
 		channel: "paperless",
-		sourceRef: `${c.baseUrl}#${doc.id}`,
+		sourceRef,
 		kind: "document",
 		source: store,
 		pageType: "invoice",
@@ -355,7 +408,10 @@ export const paperlessSource: SourceModule = {
 	async poll(source) {
 		const config = paperlessConfig(source);
 		const c = client(source);
-		const cursor = (source.cursor ?? {}) as { modifiedAfter?: string };
+		const cursor = (source.cursor ?? {}) as {
+			modifiedAfter?: string;
+			lastId?: number;
+		};
 		const [tags, correspondents, types] = await Promise.all([
 			nameMap(c, "/api/tags/"),
 			nameMap(c, "/api/correspondents/"),
@@ -369,6 +425,7 @@ export const paperlessSource: SourceModule = {
 			: undefined;
 
 		let lastGood = cursor.modifiedAfter;
+		let lastId = cursor.lastId ?? 0;
 		let next: string | null = documentsQuery(config, lastGood);
 		let processed = 0;
 		let created = 0;
@@ -377,6 +434,16 @@ export const paperlessSource: SourceModule = {
 			const page: Page<PaperlessDocument> =
 				await c.json<Page<PaperlessDocument>>(next);
 			for (const doc of page.results ?? []) {
+				// Overlap the strict timestamp boundary and resume by stable ID.
+				if (!doc.modified || !Number.isFinite(Date.parse(doc.modified)))
+					throw new Error("Missing document revision time");
+				if (
+					cursor.modifiedAfter &&
+					(Date.parse(doc.modified) < Date.parse(cursor.modifiedAfter) ||
+						(doc.modified === cursor.modifiedAfter &&
+							doc.id <= (cursor.lastId ?? 0)))
+				)
+					continue;
 				if (processed >= MAX_PER_POLL) break pages;
 				processed++;
 				// Our own uploads come back with the push tag: never re-import them.
@@ -389,13 +456,19 @@ export const paperlessSource: SourceModule = {
 						break pages;
 					}
 				}
-				if (doc.modified) lastGood = doc.modified;
+				lastGood = doc.modified;
+				lastId = doc.id;
 			}
 			next = relativeNext(page.next);
 		}
-		if (failure && lastGood === cursor.modifiedAfter) throw new Error(failure);
+		if (
+			failure &&
+			lastGood === cursor.modifiedAfter &&
+			lastId === (cursor.lastId ?? 0)
+		)
+			throw new Error(failure);
 		return {
-			cursor: lastGood ? { modifiedAfter: lastGood } : undefined,
+			cursor: lastGood ? { modifiedAfter: lastGood, lastId } : undefined,
 			created,
 			summary: `${processed} document(s) checked, ${created} imported${failure ? `; stopped at ${failure}` : ""}`,
 		};

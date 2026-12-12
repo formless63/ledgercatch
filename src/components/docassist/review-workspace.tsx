@@ -639,6 +639,24 @@ export function ReviewWorkspace({
 				</div>
 
 				<div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+					{(capture.note || capture.hints) && (
+						<section className="mb-3 rounded border p-2 text-xs break-words">
+							<strong>Submitted with this document</strong>
+							{capture.hints?.merchant && (
+								<p>Merchant · {capture.hints.merchant}</p>
+							)}
+							{capture.hints?.entityId && (
+								<p>
+									Entity ·{" "}
+									{activeEntities.find((e) => e.id === capture.hints?.entityId)
+										?.name ?? "Unavailable"}
+								</p>
+							)}
+							{capture.note && (
+								<p className="whitespace-pre-wrap">{capture.note}</p>
+							)}
+						</section>
+					)}
 					{linkedOrders.length > 0 && (
 						<Notice tone="success">
 							Linked to{" "}
