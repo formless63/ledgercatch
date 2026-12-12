@@ -1,9 +1,8 @@
 import { eq, inArray } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { orderListInput, ruleInput } from "./inputs";
 import { reviewInput } from "./review-input";
 
-vi.mock("./outbound.server", () => ({ emitOrderEvent: vi.fn() }));
 describe.skipIf(!process.env.DATABASE_URL)(
 	"Guarded inbox changes",
 	async () => {

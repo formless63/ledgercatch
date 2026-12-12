@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, type SQL, sql } from "drizzle-orm";
 import { webhookEndpoints } from "../automation/schema";
 import {
 	buildCapturePayload,
@@ -25,7 +25,7 @@ export async function recordTransition<
 	tx: Tx,
 	ownerId: string,
 	type: T,
-	identity: string,
+	identity: string | SQL<string>,
 	data: LedgerWebhookPayload<T>,
 ) {
 	const { event, body } = buildLedgerWebhook(type, data);
@@ -57,6 +57,26 @@ export async function recordTransition<
 			body,
 		});
 	}
+}
+
+/** Compare the locked pre-image with UPDATE RETURNING. A repeated request
+ * sees the committed state, while a later genuine reassignment or refiling
+ * gets a distinct identity even if it restores an earlier value. */
+export async function recordOrderChanges(
+	tx: Tx,
+	before: Pick<typeof orders.$inferSelect, "entityId" | "reviewState">,
+	after: typeof orders.$inferSelect,
+) {
+	const assigned =
+		after.entityId !== null && before.entityId !== after.entityId;
+	const filed = after.reviewState === "filed" && before.reviewState !== "filed";
+	if (!assigned && !filed) return;
+	const data = buildOrderPayload(after, process.env.APP_BASE_URL);
+	const identity = sql<string>`${after.id}::text||':'||pg_current_xact_id()::text`;
+	if (assigned)
+		await recordTransition(tx, after.ownerId, "order.assigned", identity, data);
+	if (filed)
+		await recordTransition(tx, after.ownerId, "order.filed", identity, data);
 }
 
 export async function recordOrderCreated(tx: Tx, ownerId: string, id: string) {
