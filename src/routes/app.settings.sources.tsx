@@ -145,6 +145,9 @@ function SourceCard({
 					{source.name}
 				</h2>
 				<Tag tone={STATUS_TONE[source.status]}>{source.status}</Tag>
+				{source.kind === "imap" && source.config.deleteAfterImport === true && (
+					<Tag tone="warning">Delete after import</Tag>
+				)}
 				<span className="font-mono text-[11px] text-muted-foreground">
 					{push
 						? source.lastRunAt
@@ -366,11 +369,15 @@ function SourcesPage() {
 					))
 				)}
 				<p className="text-[11px] text-muted-foreground">
-					Imported emails and documents appear under{" "}
-					<Link to="/app/captures" className="text-primary underline">
-						Captures
+					<Link
+						to="/app/captures"
+						search={{ channel: "email" }}
+						className="text-primary underline"
+					>
+						Review email captures
 					</Link>{" "}
-					with their parse status. Secrets are encrypted at rest and never shown
+					to inspect attachments, re-process messages or delete individual
+					messages from IMAP. Secrets are encrypted at rest and never shown
 					again.
 				</p>
 			</div>

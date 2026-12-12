@@ -4,8 +4,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { STORE_IDS } from "#/shared/capture";
-import { idInput, insightsInput } from "./inputs";
+import { captureFilterInput, idInput, insightsInput } from "./inputs";
 
 const reviewUi = () => import("./review-ui.server");
 
@@ -21,14 +20,13 @@ export const getInsightsSupplement = createServerFn({ method: "POST" })
 	.validator(insightsInput)
 	.handler(async ({ data }) => (await reviewUi()).getInsightsSupplement(data));
 
-export const getCaptureFacets = createServerFn({ method: "GET" }).handler(
-	async () => (await reviewUi()).getCaptureFacets(),
-);
+export const getCaptureFacets = createServerFn({ method: "GET" })
+	.validator(captureFilterInput)
+	.handler(async ({ data }) => (await reviewUi()).getCaptureFacets(data));
 
 export const reprocessFailedCaptures = createServerFn({ method: "POST" })
 	.validator(
-		z.object({
-			source: z.enum(STORE_IDS).optional(),
+		captureFilterInput.extend({
 			includeNeedsReview: z.boolean().optional(),
 		}),
 	)

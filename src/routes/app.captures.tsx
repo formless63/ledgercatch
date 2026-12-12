@@ -6,6 +6,7 @@ import { STORE_IDS } from "#/shared/capture";
 
 export const capturesSearchSchema = z.object({
 	status: captureListInput.shape.status.catch(undefined),
+	channel: captureListInput.shape.channel.catch(undefined),
 	source: z.enum(STORE_IDS).optional().catch(undefined),
 	capture: z.string().uuid().optional().catch(undefined),
 	page: z.number().int().min(0).optional().catch(undefined),

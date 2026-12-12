@@ -236,7 +236,12 @@ export const ruleInput = z.object({
 });
 export type RuleInput = z.input<typeof ruleInput>;
 
-export const captureListInput = z.object({
+export const captureFilterInput = z.object({
+	channel: z.literal("email").optional(),
+	source: z.enum(STORE_IDS).optional(),
+});
+
+export const captureListInput = captureFilterInput.extend({
 	status: z
 		.enum([
 			"pending",
@@ -247,7 +252,6 @@ export const captureListInput = z.object({
 			"ignored",
 		])
 		.optional(),
-	source: z.enum(STORE_IDS).optional(),
 	limit: z.number().int().min(1).max(200).default(100),
 	offset: z.number().int().min(0).default(0),
 });

@@ -23,6 +23,16 @@ Check **Capture automatically while browsing** and its store switches. Under **M
 
 Sign back into the original account and tap **Retry** for paused photos. Older uploads with no verified account remain hidden on that device. Check Documents and resubmit missing originals before clearing browser storage. If the browser cannot keep an offline copy, keep the page open until the upload finishes.
 
+## Review email captures
+
+Open **Captures → Email only** or **Settings → Sources → Review email captures**. Choose a subject to check the sender, original message, stored attachments and linked orders. The list includes forwarded and uploaded mail as well as IMAP. It shows saved captures even after removal from the mail server.
+
+- **Re-process** reads the saved message and its PDFs or images again. Use it for older captures. Check **Linked orders** and the attachment links before making corrections. If the details disagree, inspect the files and the review reason. Attach an existing file from the right order. For a missing purchase, download the attachment and upload it under **Import → Documents**. A confident upload can create an order automatically.
+- **Ignore** marks the capture ignored. It keeps the email and linked orders and leaves the server copy alone.
+- **Delete from IMAP** permanently removes one verified message from the connected mailbox after confirmation. This works for welcome messages and other mail without an order. The ledger keeps its copy, files, links and capture status. The action requires an enabled source and an IMAP server supporting UIDPLUS.
+
+For a dedicated mailbox, edit the IMAP source in **Settings → Sources**, clear the move destination, turn on **Delete from IMAP after successful import**, then save and confirm. This is off by default. The first poll sets the starting point. Only later arrivals qualify. A subsequent poll removes a message after verifying the original and checking the imported orders and attachments. Older mail, mail without orders, failed imports and unresolved files stay on the server.
+
 ## Review the inbox
 
 - Filter first. **Select all shown** covers the visible results, up to 300. **Select all matching** covers the filtered set beyond the visible page. Use **Group by store, merchant or item…** to select related purchases. Check the examples, exceptions, currencies and missing totals.

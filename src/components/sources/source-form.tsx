@@ -69,18 +69,18 @@ function FieldControl({
 	);
 	if (field.type === "checkbox")
 		return (
-			<div className="flex items-center gap-2 py-1 text-xs">
+			<div className="flex items-start gap-2 py-1 text-xs">
 				<Switch
 					checked={value === true}
 					onChange={(next) => onChange(next)}
 					label={field.label}
 				/>
-				<span>{field.label}</span>
-				{field.help && (
-					<span className="text-[11px] text-muted-foreground">
-						— {field.help}
-					</span>
-				)}
+				<div>
+					{field.label}
+					{field.help && (
+						<p className="text-[11px] text-muted-foreground">{field.help}</p>
+					)}
+				</div>
 			</div>
 		);
 	if (field.type === "select")
@@ -154,6 +154,8 @@ export function SourceForm({
 	const [secret, setSecret] = useState(() =>
 		initialValues(meta.secretFields, undefined),
 	);
+	const deleting = meta.kind === "imap" && config.deleteAfterImport === true;
+	const conflict = deleting && Boolean(String(config.moveTo ?? "").trim());
 	const save = useMutation({
 		mutationFn: async () => {
 			const intervalMinutes = meta.push
@@ -195,6 +197,15 @@ export function SourceForm({
 			className="space-y-3"
 			onSubmit={(e) => {
 				e.preventDefault();
+				if (conflict) return;
+				if (
+					deleting &&
+					source?.config.deleteAfterImport !== true &&
+					!window.confirm(
+						"Enable permanent deletion from IMAP? After the first poll, newly received messages can be deleted once their orders and attachments are fully imported. The ledger keeps a copy.",
+					)
+				)
+					return;
 				save.mutate();
 			}}
 		>
@@ -237,6 +248,12 @@ export function SourceForm({
 					))}
 				</div>
 			)}
+			{conflict && (
+				<p role="alert" className="text-xs text-red-700 dark:text-red-300">
+					Clear the move destination or turn off deletion. These actions cannot
+					be combined.
+				</p>
+			)}
 			{meta.secretFields.length > 0 && (
 				<fieldset className="grid gap-3 rounded-sm border border-border p-3 sm:grid-cols-2">
 					<legend className="label-caps px-1">
@@ -257,7 +274,11 @@ export function SourceForm({
 				</fieldset>
 			)}
 			<div className="flex gap-2">
-				<Button type="submit" variant="primary" disabled={save.isPending}>
+				<Button
+					type="submit"
+					variant="primary"
+					disabled={save.isPending || conflict}
+				>
 					{save.isPending ? "Saving…" : source ? "Save" : "Create source"}
 				</Button>
 				<Button variant="ghost" onClick={() => onDone()}>

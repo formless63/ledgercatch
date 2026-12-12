@@ -16,7 +16,7 @@ import {
 	type SQL,
 	sql,
 } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { db } from "#/db";
 import { claimableAllocationsForOwner } from "#/features/lifecycle/refunds.server";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
@@ -1645,12 +1645,15 @@ export async function listCaptures(input: z.output<typeof captureListInput>) {
 
 export async function listCapturesForOwner(
 	ownerId: string,
-	input: z.output<typeof captureListInput>,
+	input: Omit<z.output<typeof captureListInput>, "channel"> & {
+		channel?: string;
+	},
 ) {
 	const user = { id: ownerId };
 	const where: SQL[] = [eq(captures.ownerId, user.id)];
 	if (input.status) where.push(eq(captures.status, input.status));
 	if (input.source) where.push(eq(captures.source, input.source));
+	if (input.channel) where.push(eq(captures.channel, input.channel));
 	const rows = await db
 		.select({
 			id: captures.id,
@@ -1688,11 +1691,68 @@ export async function listCapturesForOwner(
 	};
 }
 
+const emailSummary = z.object({
+	skippedAttachments: z.number().optional(),
+	from: z.object({ address: z.string() }).nullish(),
+	attachments: z
+		.array(
+			z.object({
+				documentId: z.string().uuid(),
+				fileName: z.string(),
+				size: z.number(),
+			}),
+		)
+		.default([]),
+});
+
+async function emailSummaryForOwner(ownerId: string, body: unknown) {
+	const parsed = emailSummary.safeParse(body);
+	if (!parsed.success) return null;
+	const { from, attachments } = parsed.data;
+	const stored = attachments.length
+		? await db
+				.select({
+					id: documents.id,
+					linked: sql<boolean>`exists(select 1 from ${orders} where "orders"."owner_id"=${ownerId} and ${linkedDocumentForOrder(ownerId, sql`"orders"."id"`)})`,
+				})
+				.from(documents)
+				.where(
+					and(
+						eq(documents.ownerId, ownerId),
+						inArray(
+							documents.id,
+							attachments.map((a) => a.documentId),
+						),
+					),
+				)
+		: [];
+	const links = new Map(stored.map((doc) => [doc.id, doc.linked]));
+	return {
+		from: from?.address ?? null,
+		skippedAttachments: parsed.data.skippedAttachments ?? 0,
+		attachments: attachments.map((a) => ({
+			...a,
+			linked: links.get(a.documentId) ?? null,
+		})),
+	};
+}
+
 export async function getCapture(captureId: string) {
-	return getCaptureForOwner((await requireUser()).id, captureId);
+	const ownerId = (await requireUser()).id;
+	const { detail, body } = await loadCaptureDetailForOwner(ownerId, captureId);
+	// Email metadata can follow a large HTML part beyond the raw preview limit.
+	const email =
+		detail.channel === "email"
+			? await emailSummaryForOwner(ownerId, body)
+			: null;
+	return { ...detail, email };
 }
 
 export async function getCaptureForOwner(ownerId: string, captureId: string) {
+	return (await loadCaptureDetailForOwner(ownerId, captureId)).detail;
+}
+
+async function loadCaptureDetailForOwner(ownerId: string, captureId: string) {
 	const user = { id: ownerId };
 	let [row] = await db
 		.select()
@@ -1708,11 +1768,13 @@ export async function getCaptureForOwner(ownerId: string, captureId: string) {
 		})
 		.from(orderCaptures)
 		.innerJoin(orders, eq(orders.id, orderCaptures.orderId))
-		.where(eq(orderCaptures.captureId, captureId));
+		.where(
+			and(eq(orderCaptures.captureId, captureId), eq(orders.ownerId, ownerId)),
+		);
 	const LIMIT = 400_000;
 	const json =
 		row.bodyJson == null ? null : JSON.stringify(row.bodyJson, null, 2);
-	return {
+	const detail = {
 		...row,
 		capturedAt: row.capturedAt.toISOString(),
 		receivedAt: row.receivedAt.toISOString(),
@@ -1724,6 +1786,7 @@ export async function getCaptureForOwner(ownerId: string, captureId: string) {
 			(row.bodyText?.length ?? 0) > LIMIT || (json?.length ?? 0) > LIMIT,
 		orders: linked,
 	};
+	return { detail, body: row.bodyJson };
 }
 
 export async function reprocessCaptures(captureIds: string[]) {

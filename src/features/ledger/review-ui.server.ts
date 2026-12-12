@@ -12,7 +12,7 @@ import {
 	missingEvidenceForOrder,
 } from "./attachment-scope";
 import { requeueCapture } from "./captures.server";
-import type { insightsInput } from "./inputs";
+import type { captureFilterInput, insightsInput } from "./inputs";
 import { requireUser } from "./ledger.server";
 import {
 	allocations,
@@ -240,39 +240,51 @@ export async function getInsightsSupplementForOwner(
 /* ───────────────────────── captures ───────────────────────── */
 
 /** Counts per capture status and per source (for filter chips). */
-export async function getCaptureFacets() {
-	return getCaptureFacetsForOwner((await requireUser()).id);
+type CaptureFilters = z.output<typeof captureFilterInput>;
+export async function getCaptureFacets(input: CaptureFilters) {
+	return getCaptureFacetsForOwner((await requireUser()).id, input);
 }
 
-export async function getCaptureFacetsForOwner(ownerId: string) {
-	const user = { id: ownerId };
+export async function getCaptureFacetsForOwner(
+	ownerId: string,
+	input: CaptureFilters = {},
+) {
+	const scope = and(
+		eq(captures.ownerId, ownerId),
+		input.channel ? eq(captures.channel, input.channel) : undefined,
+	);
 	const [byStatus, bySource] = await Promise.all([
 		db
 			.select({ status: captures.status, n: count() })
 			.from(captures)
-			.where(eq(captures.ownerId, user.id))
+			.where(
+				and(
+					scope,
+					input.source ? eq(captures.source, input.source) : undefined,
+				),
+			)
 			.groupBy(captures.status),
 		db
 			.select({ source: captures.source, n: count() })
 			.from(captures)
-			.where(eq(captures.ownerId, user.id))
+			.where(scope)
 			.groupBy(captures.source),
 	]);
 	return { byStatus, bySource };
 }
 
 /** Re-queue every failed capture (optionally for one source), newest first. */
-export async function reprocessFailedCaptures(input: {
-	source?: string;
-	includeNeedsReview?: boolean;
-}) {
+export async function reprocessFailedCaptures(
+	input: CaptureFilters & {
+		includeNeedsReview?: boolean;
+	},
+) {
 	return reprocessFailedCapturesForOwner((await requireUser()).id, input);
 }
 
 export async function reprocessFailedCapturesForOwner(
 	ownerId: string,
-	input: {
-		source?: string;
+	input: CaptureFilters & {
 		includeNeedsReview?: boolean;
 	},
 ) {
@@ -285,6 +297,7 @@ export async function reprocessFailedCapturesForOwner(
 		inArray(captures.status, statuses),
 	];
 	if (input.source) where.push(eq(captures.source, input.source));
+	if (input.channel) where.push(eq(captures.channel, input.channel));
 	const rows = await db
 		.select({ id: captures.id })
 		.from(captures)

@@ -29,6 +29,7 @@ import {
 import { getCaptureFixture } from "#/features/ledger/review-ui.functions";
 import { cn } from "#/lib/utils";
 import { Drawer, downloadText, errorMessage, MetaList } from "./drawer";
+import { EmailDetail } from "./email-detail";
 
 /** Characters rendered in the payload viewer before "show all". */
 const PREVIEW_CHARS = 120_000;
@@ -86,7 +87,7 @@ export function CaptureDetailDrawer({
 				capture && (
 					<>
 						<Button
-							disabled={reprocess.isPending}
+							disabled={reprocess.isPending || ignore.isPending}
 							onClick={() => reprocess.mutate(capture.id)}
 						>
 							<IconRefresh />
@@ -94,7 +95,11 @@ export function CaptureDetailDrawer({
 						</Button>
 						<Button
 							variant="ghost"
-							disabled={ignore.isPending || capture.status === "ignored"}
+							disabled={
+								ignore.isPending ||
+								reprocess.isPending ||
+								capture.status === "ignored"
+							}
 							onClick={() => ignore.mutate(capture.id)}
 						>
 							<IconEyeOff />
@@ -112,6 +117,13 @@ export function CaptureDetailDrawer({
 				<div className="p-4 text-xs text-muted-foreground">Loading…</div>
 			) : (
 				<div className="flex flex-col gap-4 p-3">
+					{capture.channel === "email" && (
+						<EmailDetail
+							key={capture.id}
+							capture={capture}
+							busy={reprocess.isPending || ignore.isPending}
+						/>
+					)}
 					<MetaList
 						items={[
 							{
@@ -132,18 +144,23 @@ export function CaptureDetailDrawer({
 								),
 							},
 							{
-								label: "Page",
-								value: (
-									<a
-										href={capture.pageUrl}
-										target="_blank"
-										rel="noreferrer noopener"
-										className="inline-flex items-center gap-1 break-all font-mono text-[11px] text-primary hover:underline"
-									>
-										{capture.pageUrl}
-										<IconExternalLink className="size-3 shrink-0" />
-									</a>
-								),
+								label: capture.channel === "email" ? "Message" : "Page",
+								value:
+									capture.channel === "email" ? (
+										<span className="break-all font-mono text-[11px]">
+											{capture.pageUrl}
+										</span>
+									) : (
+										<a
+											href={capture.pageUrl}
+											target="_blank"
+											rel="noreferrer noopener"
+											className="inline-flex items-center gap-1 break-all font-mono text-[11px] text-primary hover:underline"
+										>
+											{capture.pageUrl}
+											<IconExternalLink className="size-3 shrink-0" />
+										</a>
+									),
 							},
 							...(capture.requestUrl
 								? [

@@ -2,6 +2,7 @@ import {
 	IconAlertTriangle,
 	IconChevronLeft,
 	IconChevronRight,
+	IconMail,
 	IconRefresh,
 	IconStack2,
 } from "@tabler/icons-react";
@@ -48,6 +49,7 @@ export type CaptureStatus = (typeof CAPTURE_STATUSES)[number];
 export type CapturesPageSearch = {
 	status?: CaptureStatus;
 	source?: StoreId;
+	channel?: "email";
 	capture?: string;
 	page?: number;
 };
@@ -68,9 +70,10 @@ export function CapturesPage({
 }) {
 	const invalidate = useInvalidateLedger();
 	const page = search.page ?? 0;
+	const scope = { source: search.source, channel: search.channel };
 	const filters = {
+		...scope,
 		status: search.status,
-		source: search.source,
 		limit: PAGE_SIZE,
 		offset: page * PAGE_SIZE,
 	};
@@ -78,11 +81,10 @@ export function CapturesPage({
 		queryKey: ledgerKeys.captures(filters),
 		queryFn: () => listCaptures({ data: filters }),
 		refetchInterval: POLL_MS,
-		placeholderData: (previous) => previous,
 	});
 	const facets = useQuery({
-		queryKey: ledgerKeys.captures("facets"),
-		queryFn: () => getCaptureFacets(),
+		queryKey: ledgerKeys.captures(["facets", scope]),
+		queryFn: () => getCaptureFacets({ data: scope }),
 		refetchInterval: POLL_MS,
 	});
 	const statusCount = new Map(
@@ -91,8 +93,7 @@ export function CapturesPage({
 	const failedCount = statusCount.get("failed") ?? 0;
 
 	const reprocessFailed = useMutation({
-		mutationFn: () =>
-			reprocessFailedCaptures({ data: { source: search.source } }),
+		mutationFn: () => reprocessFailedCaptures({ data: scope }),
 		onSuccess: (result) => {
 			toast.success(
 				result.queued
@@ -112,7 +113,7 @@ export function CapturesPage({
 		<div className="flex min-h-full flex-col">
 			<PageHeader
 				title="Captures"
-				description="Ingest log: every raw payload the extension sent, how it parsed, and what it produced. Polls every 10s."
+				description="Inspect emails, documents and browser captures alongside their linked orders."
 				actions={
 					<>
 						<Button
@@ -142,6 +143,19 @@ export function CapturesPage({
 			</div>
 
 			<div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
+				<Button
+					size="xs"
+					variant={search.channel === "email" ? "primary" : "secondary"}
+					aria-pressed={search.channel === "email"}
+					onClick={() =>
+						onSearch({
+							channel: search.channel === "email" ? undefined : "email",
+							page: undefined,
+						})
+					}
+				>
+					<IconMail /> Email only
+				</Button>
 				<fieldset className="flex flex-wrap items-center gap-1">
 					<legend className="sr-only">Filter by status</legend>
 					<StatusChip
@@ -215,9 +229,9 @@ export function CapturesPage({
 						icon={<IconStack2 className="size-6" />}
 						title="No captures"
 					>
-						{search.status || search.source
+						{search.status || search.source || search.channel
 							? "Nothing matches these filters."
-							: "Install the extension and browse your order pages; captures will appear here."}
+							: "Connect a mailbox or browse order pages with the extension."}
 					</EmptyState>
 				) : (
 					<div className="overflow-x-auto rounded border border-border bg-card">
@@ -232,7 +246,7 @@ export function CapturesPage({
 									<Th className="hidden lg:table-cell">Kind</Th>
 									<Th className="hidden xl:table-cell">Trigger</Th>
 									<Th className="hidden lg:table-cell">Page type</Th>
-									<Th>Page</Th>
+									<Th>{search.channel ? "Subject" : "Page or subject"}</Th>
 									<Th>Status</Th>
 									<Th className="hidden md:table-cell">Parser</Th>
 									<Th className="text-right">Orders</Th>
