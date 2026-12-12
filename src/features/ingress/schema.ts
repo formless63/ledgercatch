@@ -177,6 +177,8 @@ export const extensionReceipts = pgTable(
 		recorder: integer("recorder").notNull(),
 		captureId: uuid("capture_id"),
 		documentId: uuid("document_id"),
+		documentSource: text("document_source"),
+		documentExternalOrderId: text("document_external_order_id"),
 		duplicate: integer("duplicate").notNull(),
 		receivedAt: ts("received_at").defaultNow().notNull(),
 	},

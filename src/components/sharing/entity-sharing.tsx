@@ -13,7 +13,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { formatRelative } from "#/components/app/format";
+import { formatMoney, formatRelative } from "#/components/app/format";
 import {
 	Button,
 	EmptyState,
@@ -26,6 +26,7 @@ import {
 import {
 	inviteEntityShare,
 	listEntityShares,
+	previewEntityShare,
 	revokeEntityShare,
 } from "#/features/sharing/sharing.functions";
 
@@ -92,10 +93,20 @@ export function EntitySharing({ entityId }: { entityId?: string } = {}) {
 
 	const invalidate = () =>
 		queryClient.invalidateQueries({ queryKey: sharingKey });
+	const preview = useMutation({
+		mutationFn: (data: { entityId: string; email: string }) =>
+			previewEntityShare({ data }),
+		onError: (error) => toast.error(errorMessage(error)),
+	});
+	const scope = preview.data;
 	const invite = useMutation({
-		mutationFn: (input: { entityId: string; email: string }) =>
-			inviteEntityShare({ data: input }),
+		mutationFn: (input: {
+			entityId: string;
+			email: string;
+			previewHash: string;
+		}) => inviteEntityShare({ data: { ...input, acknowledged: true } }),
 		onSuccess: (result, input) => {
+			preview.reset();
 			setLastInvite({
 				email: input.email,
 				url: result.inviteUrl,
@@ -142,26 +153,26 @@ export function EntitySharing({ entityId }: { entityId?: string } = {}) {
 			bodyClassName="flex flex-col gap-3 p-3"
 		>
 			<p className="text-xs text-muted-foreground">
-				Give an accountant or bookkeeper read-only access to one entity: its
-				allocated orders, invoices, claims, monthly totals and CSV export. They
-				sign in with their own email at{" "}
-				<span className="font-mono">/share</span> and never see other
-				entities&apos; amounts. Every invite, acceptance, download and revoke is
-				recorded in the audit log.
+				Viewers can read one entity’s allocated orders, claims, monthly totals
+				and CSV exports. Access includes complete invoices and receipts,
+				including any other purchases printed on them.
 			</p>
 			<form
 				className="grid gap-1.5 sm:grid-cols-[12rem_minmax(0,1fr)_auto]"
 				onSubmit={(event) => {
 					event.preventDefault();
 					if (!selectedEntity || !email.trim()) return;
-					invite.mutate({ entityId: selectedEntity, email: email.trim() });
+					preview.mutate({ entityId: selectedEntity, email: email.trim() });
 				}}
 			>
 				<Select
 					aria-label="Entity"
 					value={selectedEntity}
 					disabled={!!entityId}
-					onChange={(e) => setTarget(e.target.value)}
+					onChange={(e) => {
+						preview.reset();
+						setTarget(e.target.value);
+					}}
 				>
 					{activeEntities.map((entity) => (
 						<option key={entity.id} value={entity.id}>
@@ -174,7 +185,10 @@ export function EntitySharing({ entityId }: { entityId?: string } = {}) {
 					aria-label="Grantee email"
 					placeholder="accountant@example.com"
 					value={email}
-					onChange={(e) => setEmail(e.target.value)}
+					onChange={(e) => {
+						preview.reset();
+						setEmail(e.target.value);
+					}}
 					required
 				/>
 				<Button
@@ -183,9 +197,95 @@ export function EntitySharing({ entityId }: { entityId?: string } = {}) {
 					disabled={invite.isPending || !selectedEntity || !email.trim()}
 				>
 					<IconMailForward />
-					Invite viewer
+					Preview access
 				</Button>
 			</form>
+			{scope && (
+				<section className="grid gap-2 rounded-sm border border-border p-3 text-xs">
+					<strong>
+						{scope.entityName} · {scope.email} · {scope.orders.length} orders ·{" "}
+						{scope.claims.length} claims
+					</strong>
+					<div className="max-h-72 divide-y divide-border overflow-auto">
+						{scope.orders.map((order) => (
+							<div key={order.allocationId} className="space-y-1 py-2">
+								<div>
+									{order.orderDate} · {order.merchantName || order.source} ·{" "}
+									{order.externalOrderId} ·{" "}
+									{formatMoney(order.amountMinor, order.currency)}{" "}
+									{order.sharedOrder && <Tag tone="warning">Mixed order</Tag>}
+								</div>
+								<div className="text-muted-foreground">
+									{order.categoryName} {order.categoryCode} · {order.status} ·{" "}
+									{order.reviewState} · {order.reimbursementStatus}{" "}
+									{order.paymentLast4 && (
+										<> · Card ending {order.paymentLast4}</>
+									)}{" "}
+									<span className="break-all">{order.orderUrl}</span>
+								</div>
+								{order.items.map((item) => (
+									<div key={item.id}>
+										{item.quantity} × {item.title} {item.variant} {item.sku} ·{" "}
+										{formatMoney(item.unitPriceMinor, order.currency)} each ·{" "}
+										{formatMoney(item.totalMinor, order.currency)}
+									</div>
+								))}
+								{order.documents.map((file) => (
+									<a
+										className="block underline"
+										key={file.id}
+										href={`/api/documents/${file.id}`}
+										target="_blank"
+										rel="noreferrer"
+									>
+										Open full {file.kind} · {file.fileName}
+									</a>
+								))}
+							</div>
+						))}
+						{scope.claims.map((claim) => (
+							<div key={claim.id} className="py-2">
+								<strong>
+									{claim.counterparty?.name} · {claim.reference} ·{" "}
+									{claim.direction} · {claim.status} ·{" "}
+									{formatMoney(claim.totalMinor, claim.currency)}
+								</strong>
+								{claim.lines.map((line) => (
+									<div key={line.orderId}>
+										{line.orderDate} · {line.merchantName || line.source} ·{" "}
+										{line.externalOrderId} ·{" "}
+										{formatMoney(line.amountMinor, line.currency)}
+									</div>
+								))}
+							</div>
+						))}
+					</div>
+					<p role="alert">
+						<strong>Full receipts and invoices are visible.</strong> These files
+						can reveal other entities’ purchases, addresses and payment details.
+						This viewer will also see future orders and files until you revoke
+						access.
+					</p>
+					<div className="flex gap-2">
+						<Button
+							variant="primary"
+							disabled={invite.isPending}
+							onClick={() =>
+								invite.mutate({
+									entityId: scope.entityId,
+									email: scope.email,
+									previewHash: scope.previewHash,
+								})
+							}
+						>
+							Allow full receipts and invite
+						</Button>
+						<Button disabled={invite.isPending} onClick={() => preview.reset()}>
+							Cancel
+						</Button>
+					</div>
+				</section>
+			)}
 			{lastInvite && (
 				<div className="flex flex-wrap items-center gap-2 rounded-sm border border-border bg-muted/40 px-2 py-1.5 text-[11px]">
 					<span className="text-muted-foreground">
@@ -250,14 +350,14 @@ export function EntitySharing({ entityId }: { entityId?: string } = {}) {
 														variant="ghost"
 														disabled={invite.isPending}
 														onClick={() =>
-															invite.mutate({
+															preview.mutate({
 																entityId: share.entityId,
 																email: share.granteeEmail,
 															})
 														}
 													>
 														<IconMailForward />
-														Resend
+														Preview resend
 													</Button>
 												)}
 												<Button

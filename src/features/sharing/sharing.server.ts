@@ -8,6 +8,7 @@
  *    scoped by BOTH `grant.ownerId` and `grant.entityId`; owner functions are
  *    never called with a grantee's id.
  */
+import { createHash } from "node:crypto";
 import {
 	and,
 	asc,
@@ -36,8 +37,13 @@ import {
 import { auth } from "#/lib/auth";
 import { minorToDecimal, toCsv } from "../backup/csv";
 import {
+	eligibleDocumentForOrder,
+	evidenceCountForOrder,
+} from "../ledger/attachment-scope";
+import {
 	allocations,
 	categories,
+	claimLines,
 	claims,
 	documents,
 	entities,
@@ -200,7 +206,7 @@ async function sendInviteEmail(input: {
  */
 export async function createShareForOwner(
 	ownerId: string,
-	input: { entityId: string; email: string },
+	input: { entityId: string; email: string; previewHash: string },
 ) {
 	const email = normalizeEmail(input.email);
 	if (!isValidEmail(email))
@@ -227,57 +233,66 @@ export async function createShareForOwner(
 	const token = generateShareToken();
 	const tokenHash = hashShareToken(token);
 	const tokenExpiresAt = new Date(Date.now() + INVITE_TTL_MS);
-	const shareId = await db.transaction(async (tx) => {
-		const [existing] = await tx
-			.select({
-				id: entityShares.id,
-				acceptedUserId: entityShares.acceptedUserId,
-			})
-			.from(entityShares)
-			.where(
-				and(
-					eq(entityShares.ownerId, ownerId),
-					eq(entityShares.entityId, entity.id),
-					eq(entityShares.granteeEmail, email),
-					isNull(entityShares.revokedAt),
-				),
-			)
-			.for("update");
-		if (existing?.acceptedUserId)
-			throw new SharingError(
-				"CONFLICT",
-				"This person already has access to this entity.",
-			);
-		if (existing) {
-			await tx
-				.update(entityShares)
-				.set({ tokenHash, tokenExpiresAt })
-				.where(eq(entityShares.id, existing.id));
-			await audit(tx, ownerId, "share.reissued", existing.id, {
-				entityId: entity.id,
-				granteeEmail: email,
-			});
-			return existing.id;
-		}
-		const [created] = await tx
-			.insert(entityShares)
-			.values({
-				ownerId,
+	const shareId = await db.transaction(
+		async (tx) => {
+			const current = await shareProjection(tx, ownerId, input);
+			if (current.previewHash !== input.previewHash)
+				throw new SharingError(
+					"CONFLICT",
+					"Shared content or recipient changed. Preview again before inviting.",
+				);
+			const [existing] = await tx
+				.select({
+					id: entityShares.id,
+					acceptedUserId: entityShares.acceptedUserId,
+				})
+				.from(entityShares)
+				.where(
+					and(
+						eq(entityShares.ownerId, ownerId),
+						eq(entityShares.entityId, entity.id),
+						eq(entityShares.granteeEmail, email),
+						isNull(entityShares.revokedAt),
+					),
+				)
+				.for("update");
+			if (existing?.acceptedUserId)
+				throw new SharingError(
+					"CONFLICT",
+					"This person already has access to this entity.",
+				);
+			if (existing) {
+				await tx
+					.update(entityShares)
+					.set({ tokenHash, tokenExpiresAt })
+					.where(eq(entityShares.id, existing.id));
+				await audit(tx, ownerId, "share.reissued", existing.id, {
+					entityId: entity.id,
+					granteeEmail: email,
+				});
+				return existing.id;
+			}
+			const [created] = await tx
+				.insert(entityShares)
+				.values({
+					ownerId,
+					entityId: entity.id,
+					granteeEmail: email,
+					role: "viewer",
+					tokenHash,
+					tokenExpiresAt,
+				})
+				.returning({ id: entityShares.id });
+			if (!created) throw new Error("Share insert failed");
+			await audit(tx, ownerId, "share.invited", created.id, {
 				entityId: entity.id,
 				granteeEmail: email,
 				role: "viewer",
-				tokenHash,
-				tokenExpiresAt,
-			})
-			.returning({ id: entityShares.id });
-		if (!created) throw new Error("Share insert failed");
-		await audit(tx, ownerId, "share.invited", created.id, {
-			entityId: entity.id,
-			granteeEmail: email,
-			role: "viewer",
-		});
-		return created.id;
-	});
+			});
+			return created.id;
+		},
+		{ isolationLevel: "repeatable read" },
+	);
 	const url = inviteUrl(token);
 	const emailed = await sendInviteEmail({
 		to: email,
@@ -485,7 +500,9 @@ export type ViewerShare = Awaited<
 export type SharedRange = { from?: string; to?: string; q?: string };
 
 /** The one place that defines which allocation rows a grant can see. */
-function allocationScope(grant: Grant, range: SharedRange = {}): SQL[] {
+type Scope = Pick<Grant, "ownerId" | "entityId">;
+type Reader = Pick<typeof db, "select">;
+function allocationScope(grant: Scope, range: SharedRange = {}): SQL[] {
 	const where: SQL[] = [
 		eq(allocations.entityId, grant.entityId),
 		eq(orders.ownerId, grant.ownerId),
@@ -506,8 +523,12 @@ function allocationScope(grant: Grant, range: SharedRange = {}): SQL[] {
 	return where;
 }
 
-function sharedRowsQuery(grant: Grant, range: SharedRange) {
-	return db
+function sharedRowsQuery(
+	grant: Scope,
+	range: SharedRange,
+	reader: Reader = db,
+) {
+	return reader
 		.select({
 			allocationId: allocations.id,
 			orderId: orders.id,
@@ -525,7 +546,7 @@ function sharedRowsQuery(grant: Grant, range: SharedRange) {
 			categoryCode: categories.code,
 			// Boolean only: other entities' ids and amounts are never selected.
 			sharedOrder: sql<boolean>`exists (select 1 from ${allocations} a2 where a2.order_id = ${orders.id} and a2.entity_id <> ${grant.entityId})`,
-			hasInvoice: sql<boolean>`exists (select 1 from ${documents} d where d.order_id = ${orders.id} and d.owner_id = ${grant.ownerId} and d.kind in ('invoice', 'receipt'))`,
+			hasInvoice: sql<boolean>`${evidenceCountForOrder(grant.ownerId)}>0`,
 		})
 		.from(allocations)
 		.innerJoin(orders, eq(orders.id, allocations.orderId))
@@ -691,7 +712,7 @@ export async function getSharedOrderForGrantee(grant: Grant, orderId: string) {
 			.from(documents)
 			.where(
 				and(
-					eq(documents.orderId, order.id),
+					eligibleDocumentForOrder(grant.ownerId, order.id),
 					eq(documents.ownerId, grant.ownerId),
 					inArray(documents.kind, [...SHARED_DOCUMENT_KINDS]),
 				),
@@ -724,7 +745,10 @@ export type SharedOrderDetail = Awaited<
 >;
 
 export async function listSharedClaimsForGrantee(grant: Grant) {
-	const claimRows = await db
+	return scopedClaims(db, grant);
+}
+async function scopedClaims(reader: Reader, grant: Scope) {
+	const claimRows = await reader
 		.select({
 			id: claims.id,
 			payerEntityId: claims.payerEntityId,
@@ -748,8 +772,7 @@ export async function listSharedClaimsForGrantee(grant: Grant) {
 				ne(claims.status, "void"),
 			),
 		)
-		.orderBy(desc(claims.createdAt))
-		.limit(500);
+		.orderBy(desc(claims.createdAt), asc(claims.id));
 	if (claimRows.length === 0) return [];
 	const counterpartyIds = [
 		...new Set(
@@ -759,7 +782,7 @@ export async function listSharedClaimsForGrantee(grant: Grant) {
 		),
 	];
 	const [entityRows, lineRows] = await Promise.all([
-		db
+		reader
 			.select({ id: entities.id, name: entities.name, color: entities.color })
 			.from(entities)
 			.where(
@@ -768,7 +791,7 @@ export async function listSharedClaimsForGrantee(grant: Grant) {
 					inArray(entities.id, counterpartyIds),
 				),
 			),
-		db
+		reader
 			.select({
 				claimId: allocations.claimId,
 				orderId: orders.id,
@@ -777,14 +800,26 @@ export async function listSharedClaimsForGrantee(grant: Grant) {
 				merchantName: orders.merchantName,
 				source: orders.source,
 				externalOrderId: orders.externalOrderId,
-				amountMinor: allocations.amountMinor,
+				amountMinor:
+					sql<number>`coalesce(${claimLines.amountMinor},${allocations.amountMinor})`.mapWith(
+						Number,
+					),
 				currency: allocations.currency,
 				reimbursementStatus: allocations.reimbursementStatus,
 			})
 			.from(allocations)
 			.innerJoin(orders, eq(orders.id, allocations.orderId))
+			.leftJoin(
+				claimLines,
+				and(
+					eq(claimLines.ownerId, grant.ownerId),
+					eq(claimLines.claimId, allocations.claimId),
+					eq(claimLines.allocationId, allocations.id),
+				),
+			)
 			.where(
 				and(
+					ne(orders.reviewState, "ignored"),
 					eq(orders.ownerId, grant.ownerId),
 					inArray(
 						allocations.claimId,
@@ -792,7 +827,7 @@ export async function listSharedClaimsForGrantee(grant: Grant) {
 					),
 				),
 			)
-			.orderBy(asc(orders.orderDate)),
+			.orderBy(asc(orders.orderDate), asc(allocations.id)),
 	]);
 	const entityById = new Map(entityRows.map((e) => [e.id, e]));
 	return claimRows.map((claim) => {
@@ -829,9 +864,9 @@ export async function exportSharedCsvForGrantee(
 	grant: Grant,
 	range: SharedRange,
 ) {
-	const rows = await sharedRowsQuery(grant, range)
-		.orderBy(asc(orders.orderDate))
-		.limit(50_000);
+	const rows = await sharedRowsQuery(grant, range).orderBy(
+		asc(orders.orderDate),
+	);
 	const csv = toCsv(
 		[
 			"order_date",
@@ -894,10 +929,10 @@ export async function findSharedDocumentForGrantee(
 			fileName: documents.fileName,
 			contentType: documents.contentType,
 			storageKey: documents.storageKey,
-			orderId: documents.orderId,
+			orderId: orders.id,
 		})
 		.from(documents)
-		.innerJoin(orders, eq(orders.id, documents.orderId))
+		.innerJoin(orders, eligibleDocumentForOrder(grant.ownerId, orders.id))
 		.innerJoin(
 			allocations,
 			and(
@@ -923,4 +958,119 @@ export async function auditSharedDownload(grant: Grant, documentId: string) {
 		entityId: grant.entityId,
 		documentId,
 	}).catch(() => {});
+}
+
+export function previewShareForOwner(
+	ownerId: string,
+	input: { entityId: string; email: string },
+) {
+	return db.transaction((tx) => shareProjection(tx, ownerId, input), {
+		isolationLevel: "repeatable read",
+		accessMode: "read only",
+	});
+}
+
+async function shareProjection(
+	reader: Reader,
+	ownerId: string,
+	input: { entityId: string; email: string },
+) {
+	const email = normalizeEmail(input.email);
+	if (!isValidEmail(email))
+		throw new SharingError("INVALID", "Enter a valid email address.");
+	const scope = { ownerId, entityId: input.entityId };
+	const [entity] = await reader
+		.select({ name: entities.name })
+		.from(entities)
+		.where(
+			and(
+				eq(entities.ownerId, ownerId),
+				eq(entities.id, input.entityId),
+				isNull(entities.archivedAt),
+			),
+		);
+	if (!entity) throw new SharingError("NOT_FOUND", "Entity not found.");
+	const rows = await sharedRowsQuery(scope, {}, reader).orderBy(
+		desc(orders.orderDate),
+		asc(allocations.id),
+	);
+	const headers = await reader
+		.select({
+			orderId: orders.id,
+			orderUrl: orders.orderUrl,
+			paymentLast4: paymentMethods.last4,
+		})
+		.from(orders)
+		.innerJoin(allocations, eq(allocations.orderId, orders.id))
+		.leftJoin(
+			paymentMethods,
+			and(
+				eq(paymentMethods.id, orders.paymentMethodId),
+				eq(paymentMethods.ownerId, ownerId),
+			),
+		)
+		.where(and(...allocationScope(scope)));
+	const items = await reader
+		.select({
+			orderId: orders.id,
+			id: orderItems.id,
+			title: orderItems.title,
+			sku: orderItems.sku,
+			variant: orderItems.variant,
+			quantity: orderItems.quantity,
+			unitPriceMinor: orderItems.unitPriceMinor,
+			totalMinor: orderItems.totalMinor,
+		})
+		.from(orders)
+		.innerJoin(allocations, eq(allocations.orderId, orders.id))
+		.innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+		.where(
+			and(
+				...allocationScope(scope),
+				sql`coalesce(${orderItems.entityId},${orders.entityId})=${scope.entityId}`,
+			),
+		)
+		.orderBy(asc(orderItems.position), asc(orderItems.id));
+	const files = await reader
+		.select({
+			orderId: orders.id,
+			id: documents.id,
+			kind: documents.kind,
+			fileName: documents.fileName,
+			sha256: documents.sha256,
+			sizeBytes: documents.sizeBytes,
+		})
+		.from(orders)
+		.innerJoin(allocations, eq(allocations.orderId, orders.id))
+		.innerJoin(documents, eligibleDocumentForOrder(ownerId, orders.id))
+		.where(and(...allocationScope(scope)))
+		.orderBy(asc(documents.id));
+	const byId = new Map(headers.map((row) => [row.orderId, row]));
+	function byOrder<T extends { orderId: string }>(values: T[]) {
+		const result = new Map<string, T[]>();
+		for (const value of values) {
+			const group = result.get(value.orderId) ?? [];
+			group.push(value);
+			result.set(value.orderId, group);
+		}
+		return result;
+	}
+	const linesByOrder = byOrder(items);
+	const filesByOrder = byOrder(files);
+	const projection = {
+		email,
+		entityId: scope.entityId,
+		entityName: entity.name,
+		orders: rows.map((row) => ({
+			...byId.get(row.orderId),
+			...row,
+			items: linesByOrder.get(row.orderId) ?? [],
+			documents: filesByOrder.get(row.orderId) ?? [],
+		})),
+		claims: await scopedClaims(reader, scope),
+	};
+	const previewHash = createHash("sha256")
+		.update(JSON.stringify({ ownerId, projection }))
+		.digest("hex");
+	return { ...projection, previewHash };
 }

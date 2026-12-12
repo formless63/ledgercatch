@@ -1,9 +1,21 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNotNull, isNull } from "drizzle-orm";
+import {
+	and,
+	desc,
+	eq,
+	gte,
+	inArray,
+	isNotNull,
+	isNull,
+	or,
+	sql,
+} from "drizzle-orm";
 import { db } from "#/db";
+import { linkedDocumentForOrder } from "#/features/ledger/attachment-scope";
 import {
 	captures,
 	documents,
+	orderAliases,
 	orderCaptures,
 	orders,
 } from "#/features/ledger/schema";
@@ -35,7 +47,13 @@ export async function receiptForOwner(
 	ownerId: string,
 	client: CaptureEnvelope["client"],
 	requestId: string | undefined,
-	payload: { captureId?: string; documentId?: string; duplicate: boolean },
+	payload: {
+		captureId?: string;
+		documentId?: string;
+		documentSource?: string | null;
+		documentExternalOrderId?: string | null;
+		duplicate: boolean;
+	},
 	detail?: CaptureEnvelope["detail"],
 ) {
 	if (!client || !requestId) return;
@@ -67,7 +85,11 @@ export async function receiptForOwner(
 			if (
 				!prior ||
 				prior.captureId !== (payload.captureId ?? null) ||
-				prior.documentId !== (payload.documentId ?? null)
+				prior.documentId !== (payload.documentId ?? null) ||
+				(prior.documentSource !== null &&
+					(prior.documentSource !== payload.documentSource ||
+						prior.documentExternalOrderId !==
+							(payload.documentExternalOrderId ?? null)))
 			)
 				throw new ApiHttpError(409, "bad_request", "Upload identity conflict");
 			return;
@@ -128,7 +150,7 @@ export async function deliveryStatusForOwner(
 					captureId: receipts.captureId,
 					documentId: receipts.documentId,
 					status: captures.status,
-					orderId: documents.orderId,
+					orderId: orders.id,
 				})
 				.from(receipts)
 				.leftJoin(
@@ -143,6 +165,24 @@ export async function deliveryStatusForOwner(
 					and(
 						eq(documents.ownerId, ownerId),
 						eq(documents.id, receipts.documentId),
+					),
+				)
+				.leftJoin(
+					orders,
+					and(
+						eq(orders.ownerId, ownerId),
+						linkedDocumentForOrder(ownerId, orders.id),
+						or(
+							and(
+								isNull(receipts.documentExternalOrderId),
+								eq(orders.id, documents.orderId),
+							),
+							and(
+								eq(orders.source, receipts.documentSource),
+								eq(orders.externalOrderId, receipts.documentExternalOrderId),
+							),
+							sql`exists(select 1 from ${orderAliases} a where a.owner_id=${ownerId} and a.order_id="orders"."id" and a.source=${receipts.documentSource} and a.external_order_id=${receipts.documentExternalOrderId})`,
+						),
 					),
 				)
 				.where(and(scope, inArray(receipts.requestId, ids)))

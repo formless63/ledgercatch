@@ -42,6 +42,7 @@ export const exportArchives = pgTable(
 			.notNull()
 			.default("queued"),
 		storageKey: text("storage_key"),
+		uploadId: text("upload_id"),
 		sizeBytes: bigint("size_bytes", { mode: "number" }),
 		documentCount: integer("document_count").notNull().default(0),
 		/** Per-table row counts and skipped documents (manifest summary). */
