@@ -183,6 +183,7 @@ export {
 	orderItems,
 	orders,
 	paymentMethods,
+	reviewBatches,
 	rules,
 	shipments,
 } from "../features/ledger/schema";
