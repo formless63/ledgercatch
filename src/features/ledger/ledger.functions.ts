@@ -91,7 +91,9 @@ export const saveCategory = createServerFn({ method: "POST" })
 	.validator(categoryInput)
 	.handler(async ({ data }) => (await ledger()).saveCategory(data));
 export const savePaymentMethod = createServerFn({ method: "POST" })
-	.validator(paymentMethodInput)
+	.validator(
+		paymentMethodInput.extend({ token: z.string().length(64).optional() }),
+	)
 	.handler(async ({ data }) => (await ledger()).savePaymentMethod(data));
 
 /* rules */
@@ -186,3 +188,21 @@ export const getInsights = createServerFn({ method: "POST" })
 export const orderFunding = createServerFn({ method: "GET" })
 	.validator(idInput)
 	.handler(async ({ data }) => (await insightsModule()).orderFunding(data.id));
+
+export const paymentHints = createServerFn({ method: "GET" }).handler(
+	async () =>
+		(await import("./payer.server")).paymentHintsForOwner(
+			(await (await ledger()).requireUser()).id,
+		),
+);
+export const previewPayer = createServerFn({ method: "POST" })
+	.validator(
+		z.object({ id: z.string().uuid(), payer: z.string().uuid().nullable() }),
+	)
+	.handler(async ({ data }) =>
+		(await import("./payer.server")).previewPayerForOwner(
+			(await (await ledger()).requireUser()).id,
+			data.id,
+			data.payer,
+		),
+	);

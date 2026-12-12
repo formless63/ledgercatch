@@ -59,6 +59,7 @@ import type {
 } from "./inputs";
 import { audit, recomputeAllocations, type Tx } from "./orders.server";
 import { afterClaims, emitOrderEvent } from "./outbound.server";
+import { payerPlan } from "./payer.server";
 import { applyRulesToInbox, loadRuleSubject } from "./process.server";
 import { reviewConditions } from "./review-views.server";
 import { evaluateRules, ruleMatches } from "./rules";
@@ -1377,14 +1378,18 @@ export async function saveCategoryForOwner(
 }
 
 export async function savePaymentMethod(
-	input: z.output<typeof paymentMethodInput>,
+	input: z.output<typeof paymentMethodInput> & { token?: string },
 ) {
-	return savePaymentMethodForOwner((await requireUser()).id, input);
+	return savePaymentMethodForOwner(
+		(await requireUser()).id,
+		input,
+		input.token ?? null,
+	);
 }
-
 export async function savePaymentMethodForOwner(
 	ownerId: string,
 	input: z.output<typeof paymentMethodInput>,
+	sessionToken?: string | null,
 ) {
 	const user = { id: ownerId };
 	await assertOwnedEntity(user.id, input.payingEntityId);
@@ -1395,41 +1400,61 @@ export async function savePaymentMethodForOwner(
 		payingEntityId: input.payingEntityId ?? null,
 		archivedAt: input.archived ? new Date() : null,
 	};
-	const id = await db.transaction(async (tx) => {
-		let methodId: string;
-		if (input.id) {
-			const [row] = await tx
-				.update(paymentMethods)
-				.set(values)
-				.where(
-					and(
-						eq(paymentMethods.id, input.id),
-						eq(paymentMethods.ownerId, user.id),
-					),
-				)
-				.returning({ id: paymentMethods.id });
-			if (!row) throw new Error("NOT_FOUND");
-			methodId = row.id;
-		} else {
-			const [row] = await tx
-				.insert(paymentMethods)
-				.values({ ...values, ownerId: user.id })
-				.returning({ id: paymentMethods.id });
-			if (!row) throw new Error("Insert failed");
-			methodId = row.id;
-		}
-		// Paying entity drives reimbursement: refresh affected orders.
-		const affected = await tx
-			.select({ id: orders.id })
-			.from(orders)
-			.where(
-				and(eq(orders.ownerId, ownerId), eq(orders.paymentMethodId, methodId)),
-			)
-			.orderBy(orders.id)
-			.for("update");
-		for (const order of affected) await recomputeAllocations(tx, order.id);
-		return methodId;
-	});
+	const id = await db.transaction(
+		async (tx) => {
+			const plan = input.id
+				? await payerPlan(tx, ownerId, input.id, values.payingEntityId, true)
+				: null;
+			if (sessionToken !== undefined && (plan?.token ?? null) !== sessionToken)
+				throw new Error(
+					"Purchases or payment method changed. Review the impact again.",
+				);
+			if (plan?.protectedLines)
+				throw new Error(
+					"Submitted or paid reimbursements lock this payer. Review the claim history.",
+				);
+			let methodId: string;
+			if (input.id) {
+				const [row] = await tx
+					.update(paymentMethods)
+					.set(values)
+					.where(
+						and(
+							eq(paymentMethods.id, input.id),
+							eq(paymentMethods.ownerId, user.id),
+						),
+					)
+					.returning({ id: paymentMethods.id });
+				if (!row) throw new Error("NOT_FOUND");
+				methodId = row.id;
+			} else {
+				const [row] = await tx
+					.insert(paymentMethods)
+					.values({ ...values, ownerId: user.id })
+					.returning({ id: paymentMethods.id });
+				if (!row) throw new Error("Insert failed");
+				methodId = row.id;
+			}
+			if (plan) {
+				for (const orderId of plan.ids) await recomputeAllocations(tx, orderId);
+				await appendAuditEvent(tx, {
+					actor: createAuditActor("user", ownerId),
+					action: "payment_method.payer_changed",
+					subject: createAuditSubject("payment_method", methodId),
+					outcome: "success",
+					metadata: {
+						previousPayerId: plan.previous,
+						payerId: values.payingEntityId,
+						orders: plan.ids.length,
+						ignored: plan.ignored,
+						pendingChanged: plan.pending.reduce((n, t) => n + t.changed, 0),
+					},
+				});
+			}
+			return methodId;
+		},
+		{ isolationLevel: "serializable" },
+	);
 	return { id };
 }
 

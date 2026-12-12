@@ -6,10 +6,10 @@ import {
 	IconPlus,
 	IconX,
 } from "@tabler/icons-react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
-import { formatDate } from "#/components/app/format";
+import { formatDate, formatMoney } from "#/components/app/format";
 import {
 	Button,
 	EntityDot,
@@ -24,8 +24,13 @@ import {
 	useBootstrap,
 	useInvalidateLedger,
 } from "#/features/ledger/hooks";
-import { savePaymentMethod } from "#/features/ledger/ledger.functions";
+import {
+	paymentHints,
+	previewPayer,
+	savePaymentMethod,
+} from "#/features/ledger/ledger.functions";
 import { cn } from "#/lib/utils";
+import { useReviewBatch } from "../orders/review-batch";
 import { Callout, errorText } from "./ui";
 
 type Usage = Record<
@@ -270,9 +275,44 @@ export function PaymentMethodsSection({
 		);
 
 	const save = useMutation({
-		mutationFn: (input: SaveInput) =>
-			savePaymentMethod({
+		mutationFn: async (input: SaveInput) => {
+			let token: string | undefined;
+			if (
+				input.method &&
+				input.method.payingEntityId !== input.payingEntityId
+			) {
+				const impact = await previewPayer({
+					data: { id: input.method.id, payer: input.payingEntityId },
+				});
+				if (impact.previous !== input.method.payingEntityId)
+					throw new Error("Payment method changed. Refresh to continue.");
+				if (impact.protectedLines)
+					throw new Error(
+						`${impact.protectedLines} locked reimbursement lines. Review the submitted or paid claims before changing payer.`,
+					);
+				const target =
+					data?.entities.find((e) => e.id === input.payingEntityId)?.name ??
+					"Unmapped";
+				const lines = impact.pending.map(
+					(t) =>
+						`${t.currency} · ${t.changed} pending changes · ${t.countBefore} (${formatMoney(t.before, t.currency)}) → ${t.countAfter} (${formatMoney(t.after, t.currency)})`,
+				);
+				if (
+					!window.confirm(
+						[
+							`${input.method.label} → ${target}`,
+							`${impact.count} historical purchases · ${impact.ignored} ignored purchases excluded from recalculation`,
+							...(lines.length ? lines : ["No pending reimbursement changes"]),
+							"Save payer and recalculate?",
+						].join("\n"),
+					)
+				)
+					return null;
+				token = impact.token;
+			}
+			return savePaymentMethod({
 				data: {
+					token,
 					id: input.method?.id,
 					label: input.label,
 					...(input.method
@@ -281,8 +321,10 @@ export function PaymentMethodsSection({
 					payingEntityId: input.payingEntityId,
 					archived: input.archived ?? Boolean(input.method?.archivedAt),
 				},
-			}),
+			});
+		},
 		onSuccess: async (_r, input) => {
+			if (!_r) return;
 			toast.success(
 				input.method
 					? input.payingEntityId !== input.method.payingEntityId
@@ -377,6 +419,83 @@ export function PaymentMethodsSection({
 					</ul>
 				)}
 			</div>
+			<PaymentHintGroups methods={all.filter((m) => !m.archivedAt)} />
 		</Panel>
+	);
+}
+
+function PaymentHintGroups({ methods }: { methods: PaymentMethodRow[] }) {
+	const query = useQuery({
+		queryKey: ["ledger", "payment-hints"],
+		queryFn: () => paymentHints(),
+	});
+	const [choices, setChoices] = useState<Record<string, string>>({});
+	const batch = useReviewBatch();
+	const { entityById } = useBootstrap();
+	if (query.isError) return <p>Payment hints unavailable</p>;
+	const groups = query.data ?? [];
+	if (!groups.length) return null;
+	return (
+		<section className="mt-2 border-t border-border pt-2 text-xs">
+			<div className="flex flex-wrap items-center justify-between gap-1">
+				<h3 className="font-medium">
+					Unlinked inbox hints · {groups.reduce((n, g) => n + g.ids.length, 0)}{" "}
+					purchases
+				</h3>
+				{batch.history}
+			</div>
+			<p className="my-1 text-muted-foreground">
+				Suggestions use brand and card ending. Review each exact source hint
+				before linking. Linking a method records no payment.
+			</p>
+			<div className="max-h-80 overflow-auto divide-y divide-border">
+				{groups.map((g) => {
+					const key = JSON.stringify([g.source, g.hint]);
+					const choice = choices[key] ?? g.suggestion ?? "";
+					return (
+						<div
+							key={key}
+							className="grid items-center gap-2 py-1 md:grid-cols-[1fr_16rem_auto]"
+						>
+							<div className="break-words">
+								{g.source} · {g.hint} · {g.ids.length} purchases{" "}
+								{g.brand && <Tag tone="neutral">{g.brand}</Tag>}
+							</div>
+							<Select
+								aria-label={`Method for ${g.source} ${g.hint}`}
+								value={choice}
+								onChange={(e) =>
+									setChoices({ ...choices, [key]: e.target.value })
+								}
+							>
+								<option value="">Choose method…</option>
+								{methods.map((m) => (
+									<option key={m.id} value={m.id}>
+										{m.id === g.suggestion ? "Suggested · " : ""}
+										{m.label} ·{" "}
+										{entityById.get(m.payingEntityId ?? "")?.name ?? "Unmapped"}
+									</option>
+								))}
+							</Select>
+							<Button
+								size="xs"
+								disabled={batch.busy || !choice}
+								onClick={() =>
+									batch.start({
+										mode: "manual",
+										ids: g.ids,
+										hintGroup: { source: g.source, hint: g.hint },
+										changes: { paymentMethodId: choice },
+									})
+								}
+							>
+								Review link
+							</Button>
+						</div>
+					);
+				})}
+			</div>
+			{batch.panel}
+		</section>
 	);
 }
