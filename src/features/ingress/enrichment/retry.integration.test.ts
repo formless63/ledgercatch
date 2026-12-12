@@ -75,14 +75,18 @@ describe.skipIf(!process.env.DATABASE_URL)(
 			expect(first.pending).toBe(5);
 			for (const task of first.tasks)
 				await recordEnrichmentResult(ownerId, task.id, {
-					status: "done",
+					status: "failed",
+					lease: task.lease,
 					error: "synthetic local verification",
 				});
 			const second = await claimEnrichmentTasks(ownerId, 20);
 			expect(second.tasks).toHaveLength(5);
 			expect(second.pending).toBe(0);
 			for (const task of second.tasks)
-				await recordEnrichmentResult(ownerId, task.id, { status: "done" });
+				await recordEnrichmentResult(ownerId, task.id, {
+					status: "failed",
+					lease: task.lease,
+				});
 			expect((await claimEnrichmentTasks(ownerId, 20)).tasks).toEqual([]);
 		});
 		it("parser-bump retries are source-limited and atomic with the caller transaction", async () => {

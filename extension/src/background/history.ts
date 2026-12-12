@@ -1,3 +1,4 @@
+import { destination, getSettings } from "@/lib/settings";
 /** Recent-activity log + counters shown in the popup (chrome.storage.local). */
 import { browser } from "wxt/browser";
 import { HISTORY_LIMIT, type HistoryEntry, type StateShape, getState, setState } from "@/lib/state";
@@ -12,29 +13,33 @@ export function serialized<T>(fn: () => Promise<T>): Promise<T> {
 	return next;
 }
 
-export function addHistory(entry: HistoryEntry): Promise<void> {
+export function addHistory(entry: HistoryEntry, scope: string): Promise<void> {
 	return serialized(async () => {
-		const history = await getState("history");
-		await setState("history", [entry, ...history.filter((h) => h.id !== entry.id)].slice(0, HISTORY_LIMIT));
+		const history = await getState("history", scope);
+		await setState("history", [entry, ...history.filter((h) => h.id !== entry.id)].slice(0, HISTORY_LIMIT), scope);
 	});
 }
 
-export function updateHistory(id: string, patch: Partial<HistoryEntry>): Promise<void> {
+export function updateHistory(id: string, patch: Partial<HistoryEntry>, scope: string): Promise<void> {
 	return serialized(async () => {
-		const history = await getState("history");
+		const history = await getState("history", scope);
 		const idx = history.findIndex((h) => h.id === id);
 		if (idx < 0) return;
 		const next = [...history];
 		next[idx] = { ...next[idx], ...patch } as HistoryEntry;
-		await setState("history", next);
+		await setState("history", next, scope);
 	});
 }
 
-export function bumpSentToday(): Promise<void> {
+export function bumpSentToday(scope: string): Promise<void> {
 	return serialized(async () => {
 		const today = localDay(Date.now());
-		const stats = await getState("stats");
-		await setState("stats", stats.day === today ? { day: today, sent: stats.sent + 1 } : { day: today, sent: 1 });
+		const stats = await getState("stats", scope);
+		await setState(
+			"stats",
+			stats.day === today ? { day: today, sent: stats.sent + 1 } : { day: today, sent: 1 },
+			scope,
+		);
 	});
 }
 
@@ -42,13 +47,21 @@ const BADGE_COLORS = { pending: "#38BDF8", error: "#EF4444", auth: "#F59E0B" } a
 
 /** Recompute the outbox summary and the toolbar badge. */
 export async function refreshSummary(): Promise<StateShape["outboxSummary"]> {
-	const { pending, failed } = await counts();
-	const summary = { pending, failed, updatedAt: Date.now() };
-	await setState("outboxSummary", summary);
+	const settings = await getSettings();
+	const scope = destination(settings);
+	const { pending, failed, ...rest } = await counts(scope);
+	const summary = { pending, failed, ...rest, updatedAt: Date.now() };
+	await setState("outboxSummary", summary, scope);
 	const paused = await getState("authPaused");
 	let text = "";
 	let color: string = BADGE_COLORS.pending;
-	if (paused) {
+	if (settings.recorderMode) {
+		text = "REC";
+		color = BADGE_COLORS.error;
+	} else if (settings.paused) {
+		text = "Ⅱ";
+		color = BADGE_COLORS.auth;
+	} else if (paused) {
 		text = "!";
 		color = BADGE_COLORS.auth;
 	} else if (failed > 0) {

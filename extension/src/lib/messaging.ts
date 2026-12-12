@@ -21,7 +21,7 @@ export interface BackgroundProtocol {
 	"capture/submit": { req: CaptureDraft; res: SubmitOutcome };
 	/**
 	 * Auto-detect content script -> queue a platform order page snapshot.
-	 * The background re-checks the opt-in, exclusions and "once per URL".
+	 * The background re-checks the opt-in, exclusions and "short content deduplication".
 	 */
 	"capture/detected": { req: CaptureDraft; res: SubmitOutcome };
 	/** Queue a binary document for upload. `base64` is the file body. */
@@ -29,9 +29,12 @@ export interface BackgroundProtocol {
 		req: { meta: DocumentUploadMeta; base64: string; contentType: string };
 		res: { queued: true; id: string };
 	};
-	"outbox/retry": { req: null; res: { flushed: boolean } };
-	"outbox/clear": { req: { history: boolean }; res: { removed: number } };
-	"connection/test": { req: null; res: ExtensionStatus };
+	"outbox/inspect": { req: { id: string }; res: string };
+	"outbox/legacy": { req: null; res: number };
+	"outbox/refresh": { req: null; res: null };
+	"outbox/retry": { req: null | { id: string }; res: { flushed: boolean } };
+	"outbox/clear": { req: { history: boolean }; res: { removed: number; transmitted: boolean } };
+	"connection/test": { req: { serverUrl: string; apiKey: string }; res: ExtensionStatus };
 	"orders/lookup": { req: { source: StoreId; externalOrderIds: string[] }; res: OrderLookupResponse };
 	"invoices/save": {
 		req: { tabId: number; source: StoreId; pageUrl: string; candidates: InvoiceCandidate[] };

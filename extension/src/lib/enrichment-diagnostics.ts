@@ -1,3 +1,4 @@
+import { minimizeHtml, stripForCapture } from "./html";
 /** Opt-in recorder evidence stays local and is never ingested as an order. */
 import type { EnrichmentTask } from "@app/shared/capture";
 import { STORE_IDS } from "@app/shared/capture";
@@ -9,8 +10,8 @@ import { byteLength, truncateToBytes } from "./util";
 
 export const ENRICHMENT_DIAGNOSTIC_KEY = "enrichmentDiagnostic";
 export const ENRICHMENT_DIAGNOSTIC_ALARM = "enrichment-diagnostic-expiry";
-export const DIAGNOSTIC_MAX_BYTES = 512 * 1024;
-export const DIAGNOSTIC_TTL_MS = 24 * 60 * 60 * 1000;
+export const DIAGNOSTIC_MAX_BYTES = 64 * 1024;
+export const DIAGNOSTIC_TTL_MS = 10 * 60 * 1000;
 
 const schema = z.object({
 	version: z.literal(1),
@@ -61,7 +62,7 @@ export function buildEnrichmentDiagnostic(task: EnrichmentTask, facts: FetchFact
 		redirected: facts.redirected,
 		contentType: facts.contentType.slice(0, 120),
 		originalHtmlBytes: byteLength(facts.html),
-		html: truncateToBytes(facts.html, DIAGNOSTIC_MAX_BYTES),
+		html: truncateToBytes(minimizeHtml(stripForCapture(facts.html)), DIAGNOSTIC_MAX_BYTES),
 		truncated: byteLength(facts.html) > DIAGNOSTIC_MAX_BYTES,
 	};
 	let encoded = JSON.stringify(record);

@@ -10,14 +10,14 @@
  * that do not match a platform's thank-you / order-detail markup are never
  * captured, and it makes no network requests; a match is handed to the
  * service worker with `runtime.sendMessage`, which applies the opt-in,
- * exclusions and once-per-URL rule before queueing it.
+ * exclusions and short content deduplication before queueing it.
  */
 import { browser } from "wxt/browser";
 import type { ContentScriptContext } from "wxt/utils/content-script-context";
 import { defineContentScript } from "wxt/utils/define-content-script";
 import { captureHtml, serializeDocument } from "@/lib/html";
 import { sendToBackground } from "@/lib/messaging";
-import { detectOrderPage, detectorUrlKey, isExcludedUrl, mayBecomeOrderPage } from "@/lib/order-detector";
+import { detectOrderPage, isExcludedUrl, mayBecomeOrderPage } from "@/lib/order-detector";
 import { waitForDomSettle } from "@/lib/settle";
 
 /** How long to keep watching an order-ish URL for late-rendered markup (SPAs). */
@@ -36,7 +36,13 @@ async function detectorSettings(): Promise<{ enabled: boolean; serverUrl: string
 	const raw = (got[SETTINGS_STORAGE_KEY] ?? {}) as Record<string, unknown>;
 	const serverUrl = typeof raw.serverUrl === "string" ? raw.serverUrl : "";
 	const apiKey = typeof raw.apiKey === "string" ? raw.apiKey : "";
-	const enabled = raw.autoDetectOrders === true && raw.passiveCapture !== false && serverUrl !== "" && apiKey !== "";
+	const enabled =
+		raw.paused !== true &&
+		Boolean(raw.account) &&
+		raw.autoDetectOrders === true &&
+		raw.passiveCapture !== false &&
+		serverUrl !== "" &&
+		apiKey !== "";
 	return { enabled, serverUrl };
 }
 
@@ -58,7 +64,6 @@ export default defineContentScript({
 });
 
 function run(ctx: ContentScriptContext): void {
-	const sent = new Set<string>();
 	let observer: MutationObserver | null = null;
 	let stopTimer: ReturnType<typeof setTimeout> | undefined;
 	let debounce: ReturnType<typeof setTimeout> | undefined;
@@ -78,7 +83,7 @@ function run(ctx: ContentScriptContext): void {
 			if (ctx.isInvalid || location.href !== url) return;
 			const match = detectOrderPage(url, document);
 			if (!match) return;
-			sent.add(detectorUrlKey(url));
+
 			const html = captureHtml(serializeDocument(document), MAX_SNAPSHOT_BYTES);
 			await sendToBackground("capture/detected", {
 				source: "generic",
@@ -87,7 +92,13 @@ function run(ctx: ContentScriptContext): void {
 				pageType: match.pageType,
 				pageUrl: url,
 				pageTitle: document.title,
-				orderIdHints: [],
+				orderIdHints: Array.from(
+					new Set(
+						[...document.body.innerText.matchAll(/\border\s*(?:number|#|no\.?)\s*[:#]?\s*([A-Z0-9-]*\d[A-Z0-9-]*)\b/gi)]
+							.map((m) => m[1] ?? "")
+							.filter(Boolean),
+					),
+				),
 				payload: { type: "html", html },
 			});
 		} catch (err) {
@@ -99,7 +110,7 @@ function run(ctx: ContentScriptContext): void {
 
 	const check = (): boolean => {
 		const url = location.href;
-		if (busy || sent.has(detectorUrlKey(url))) return true;
+		if (busy) return true;
 		if (!detectOrderPage(url, document)) return false;
 		stopWatching();
 		void capture(url);

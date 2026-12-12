@@ -21,7 +21,13 @@ beforeEach(async () => {
 	vi.clearAllMocks();
 	await browser.storage.local.clear();
 	await browser.storage.local.set({
-		settings: parseSettings({ serverUrl: "https://ledger.example.test", apiKey: "test" }),
+		settings: parseSettings({
+			serverUrl: "https://ledger.example.test",
+			apiKey: "test",
+			account: "a".repeat(64),
+			installation: "11111111-2222-4333-8444-555555555555",
+			backgroundStores: { aliexpress: true },
+		}),
 	});
 	vi.spyOn(browser.scripting, "executeScript").mockResolvedValue([
 		{

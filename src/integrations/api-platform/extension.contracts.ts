@@ -8,6 +8,10 @@ import {
 	captureEnvelopeSchema,
 	captureResponseSchema,
 	documentUploadMetaSchema,
+	documentUploadResponseSchema,
+	enrichmentNextResponseSchema,
+	enrichmentResultRequestSchema,
+	enrichmentResultResponseSchema,
 	extensionStatusSchema,
 	orderLookupRequestSchema,
 	orderLookupResponseSchema,
@@ -34,6 +38,7 @@ const authErrors = {
 const bodyErrors = {
 	400: { description: "Malformed request", schema: apiErrorSchema },
 	413: { description: "Request body is too large", schema: apiErrorSchema },
+	409: { description: "Upload identity conflict", schema: apiErrorSchema },
 	422: { description: "Request validation failed", schema: apiErrorSchema },
 } as const;
 
@@ -51,20 +56,20 @@ export const documentUploadFormSchema = z
 	})
 	.meta({ id: "DocumentUploadForm" });
 
-export const documentUploadResponseSchema = z.object({
-	documentId: z.string(),
-	duplicate: z.boolean(),
-	orderId: z.string().nullable(),
-});
-
+export { documentUploadResponseSchema };
 export const extensionStatusOperation = defineApiOperation({
 	method: "GET",
 	path: "/api/v1/extension/status",
 	operationId: "getExtensionStatus",
 	summary: "Check the extension connection",
-	description: "Verifies the API key and returns the owning user.",
+	description:
+		"Returns account and capabilities. Pass installation (UUID) and optional comma-separated receipt request ids (up to 100). Only paired permissions return receipts.",
 	tags: ["Extension"],
 	machineAuth: true,
+	queryParams: z.object({
+		installation: z.string().uuid().optional(),
+		receipts: z.string().optional(),
+	}),
 	permissions: {},
 	responses: {
 		200: { description: "Key is valid", schema: extensionStatusSchema },
@@ -139,6 +144,50 @@ export const lookupOrdersOperation = defineApiOperation({
 });
 
 export const apiOperations: ApiOperation[] = [
+	defineApiOperation({
+		operationId: "claimDetailRequests",
+		method: "GET",
+		path: "/api/v1/enrichment/next",
+		summary: "Claim detail requests with expiring leases",
+		machineAuth: true,
+		tags: ["Extension"],
+		permissions: { orders: ["read"], captures: ["write"] },
+		queryParams: z.object({
+			protocol: z.literal("2"),
+			limit: z.string().optional(),
+			skipSources: z.string().optional(),
+		}),
+		responses: {
+			200: {
+				description: "Eligible tasks and remaining count",
+				schema: enrichmentNextResponseSchema,
+			},
+			...authErrors,
+			...bodyErrors,
+		},
+	}),
+	defineApiOperation({
+		operationId: "reportDetailFailure",
+		method: "POST",
+		path: "/api/v1/enrichment/{id}/result",
+		summary: "Report a failed, skipped or deferred detail request",
+		description:
+			"Success is determined by parsing a capture with this lease. Client completion is rejected.",
+		pathParams: z.object({ id: z.string().uuid() }),
+		requestBody: enrichmentResultRequestSchema,
+		machineAuth: true,
+		tags: ["Extension"],
+		permissions: { orders: ["read"], captures: ["write"] },
+		responses: {
+			200: {
+				description: "Result recorded",
+				schema: enrichmentResultResponseSchema,
+			},
+			404: { description: "Request not found", schema: apiErrorSchema },
+			...bodyErrors,
+			...authErrors,
+		},
+	}),
 	extensionStatusOperation,
 	createCaptureOperation,
 	uploadDocumentOperation,

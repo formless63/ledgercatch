@@ -7,6 +7,13 @@ import type { z } from "zod";
 import { db } from "#/db";
 import { user } from "#/db/schema";
 import { env } from "#/env";
+import {
+	browserAccount,
+	deliveryStatusForOwner,
+	receiptForOwner,
+	verifyBinding,
+} from "#/features/ingress/enrichment/delivery.server";
+import { hasRequiredPermissions } from "#/integrations/api-platform/permissions";
 import { requireApiKey } from "#/integrations/api-platform/principal.server";
 import {
 	ApiHttpError,
@@ -106,8 +113,37 @@ export async function extensionStatusApi(request: Request) {
 			.select({ name: user.name, email: user.email })
 			.from(user)
 			.where(eq(user.id, principal.userId));
+		const capabilities = {
+			capturesWrite: hasRequiredPermissions(principal.permissions, {
+				captures: ["write"],
+			}),
+			ordersRead: hasRequiredPermissions(principal.permissions, {
+				orders: ["read"],
+			}),
+		};
+		const params = new URL(request.url).searchParams;
+		const installation = params.get("installation");
+		const valid = (value: string) =>
+			/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+		const activity =
+			installation &&
+			valid(installation) &&
+			capabilities.capturesWrite &&
+			capabilities.ordersRead
+				? await deliveryStatusForOwner(
+						principal.userId,
+						installation,
+						(params.get("receipts") ?? "")
+							.split(",")
+							.filter(valid)
+							.slice(0, 100),
+					)
+				: { receipts: [], lastAccepted: null };
 		return Response.json(
 			extensionStatusSchema.parse({
+				account: browserAccount(principal.userId),
+				capabilities,
+				...activity,
 				appName: env.APP_NAME,
 				user: { name: owner?.name ?? "", email: owner?.email ?? "" },
 				serverTime: new Date().toISOString(),
@@ -126,7 +162,18 @@ export async function createCaptureApi(request: Request) {
 			captureEnvelopeSchema,
 			MAX_CAPTURE_BODY,
 		);
+		verifyBinding(principal.userId, envelope.client);
 		const result = await ingestCapture(principal.userId, envelope);
+		await receiptForOwner(
+			principal.userId,
+			envelope.client,
+			envelope.captureId,
+			{
+				captureId: result.canonicalId,
+				duplicate: result.status === "duplicate",
+			},
+			envelope.detail,
+		);
 		return Response.json(result, {
 			status: result.status === "accepted" ? 201 : 200,
 		});
@@ -164,6 +211,7 @@ export async function uploadDocumentApi(request: Request) {
 			throw new ApiHttpError(400, "bad_request", "`meta` must be JSON.");
 		}
 		const meta = validate(documentUploadMetaSchema, metaJson);
+		verifyBinding(principal.userId, meta.client);
 		if (file.size === 0 || file.size > MAX_DOCUMENT_BYTES)
 			throw new ApiHttpError(
 				413,
@@ -177,8 +225,13 @@ export async function uploadDocumentApi(request: Request) {
 			bytes,
 			file.type || "application/octet-stream",
 		);
+		await receiptForOwner(principal.userId, meta.client, meta.requestId, {
+			documentId: stored.id,
+			duplicate: stored.duplicate,
+		});
 		return Response.json(
 			{
+				requestId: meta.requestId,
 				documentId: stored.id,
 				duplicate: stored.duplicate,
 				orderId: stored.orderId,
@@ -215,6 +268,7 @@ export async function lookupOrdersApi(request: Request) {
 							.from(documents)
 							.where(
 								and(
+									eq(documents.ownerId, principal.userId),
 									inArray(
 										documents.orderId,
 										rows.map((row) => row.id),

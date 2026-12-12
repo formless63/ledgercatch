@@ -1,6 +1,5 @@
 import {
 	IconCheck,
-	IconDeviceFloppy,
 	IconEye,
 	IconEyeOff,
 	IconLoader2,
@@ -10,7 +9,7 @@ import {
 } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
 import { browser } from "wxt/browser";
-import { appName, extensionVersion } from "@/lib/app";
+import { appName, extensionVersion, buildFingerprint } from "@/lib/app";
 import { clearEnrichmentDiagnostic } from "@/lib/enrichment-diagnostics";
 import { sendToBackground } from "@/lib/messaging";
 import { ALL_SITES_PATTERNS } from "@/lib/order-detector";
@@ -75,28 +74,13 @@ export function Options() {
 		}
 	};
 
-	const persistConnection = async (granted: boolean): Promise<string> => {
-		if (!normalized) throw new Error("Use an HTTPS server URL, or HTTP on localhost for development");
-		await saveSettings({ serverUrl: normalized, apiKey: apiKey.trim() });
-		setServerUrl(normalized);
-		setApiKey(apiKey.trim());
-		await sendToBackground("settings/changed", null);
-		return granted ? "" : " (host access declined; requests rely on the server's CORS headers)";
-	};
-
-	const onSave = () => {
-		const permission = normalized ? requestServerPermission(normalized) : Promise.resolve(false);
-		void run("save", async () => {
-			const suffix = await persistConnection(await permission);
-			return { tone: suffix ? "warn" : "ok", text: `Saved${suffix}.` };
-		});
-	};
-
 	const onTest = () => {
 		const permission = normalized ? requestServerPermission(normalized) : Promise.resolve(false);
 		void run("test", async () => {
-			await persistConnection(await permission);
-			const status = await sendToBackground("connection/test", null);
+			if (!normalized || !(await permission)) throw new Error("Allow access to the server to verify it.");
+			const status = await sendToBackground("connection/test", { serverUrl: normalized, apiKey: apiKey.trim() });
+			setServerUrl(normalized);
+			setApiKey(apiKey.trim());
 			return { tone: "ok", text: `Connected to ${status.appName} as ${status.user.name} <${status.user.email}>.` };
 		});
 	};
@@ -135,8 +119,11 @@ export function Options() {
 		const what = history ? "the outbox AND the capture history" : "all queued (unsent) uploads";
 		if (!confirm(`Delete ${what}? This cannot be undone.`)) return;
 		void run("clear", async () => {
-			const { removed } = await sendToBackground("outbox/clear", { history });
-			return { tone: "ok", text: `Removed ${removed} queued item(s)${history ? " and cleared history" : ""}.` };
+			const { removed, transmitted } = await sendToBackground("outbox/clear", { history });
+			return {
+				tone: "ok",
+				text: `Removed ${removed} local item(s)${transmitted ? ". One request already started. Verify on server" : ""}${history ? " and cleared history" : ""}.`,
+			};
 		});
 	};
 
@@ -148,12 +135,26 @@ export function Options() {
 				<div className="flex items-center gap-2">
 					<IconPackage size={20} className="text-accent" stroke={1.75} />
 					<h1 className="text-[15px] font-semibold">{appName()}</h1>
-					<Mono className="text-muted">v{extensionVersion()}</Mono>
+					<Mono className="text-muted">
+						v{extensionVersion()} · {buildFingerprint}
+					</Mono>
 				</div>
 				<ConnectionSummary conn={conn} />
 			</header>
 
+			<Toggle
+				label="Pause all capture and uploads"
+				checked={settings.paused}
+				onChange={(paused) => update({ paused, recorderMode: false })}
+			/>
 			<Panel title="Server">
+				{settings.account ? (
+					<p className="mb-2 text-xs">
+						Verified account {settings.account.slice(0, 8)} · Installation {settings.installation.slice(0, 8)}
+					</p>
+				) : (
+					<p className="mb-2 text-xs text-warn">Verify this server and key to enable delivery.</p>
+				)}
 				<div className="flex flex-col gap-3">
 					<TextField
 						label="Server URL"
@@ -178,7 +179,7 @@ export function Options() {
 						placeholder="Paste the key created in the web app"
 						spellCheck={false}
 						autoComplete="off"
-						hint="Create it in the web app under API keys, with the captures, documents and orders permissions."
+						hint="Create it in the web app under API keys, with captures:write and orders:read."
 						right={
 							<Button
 								variant="default"
@@ -191,16 +192,6 @@ export function Options() {
 						}
 					/>
 					<div className="flex flex-wrap items-center gap-2">
-						<Button
-							variant="primary"
-							disabled={busy !== null || !normalized || !apiKey.trim()}
-							onClick={onSave}
-							icon={
-								busy === "save" ? <IconLoader2 size={14} className="animate-spin" /> : <IconDeviceFloppy size={14} />
-							}
-						>
-							Save
-						</Button>
 						<Button
 							disabled={busy !== null || !normalized || !apiKey.trim()}
 							onClick={onTest}
@@ -241,18 +232,18 @@ export function Options() {
 						checked={settings.autoDetectOrders}
 						onChange={onAutoDetect}
 						label="Auto-detect order confirmations on other sites"
-						hint="Recognizes order confirmation and order detail pages of Shopify, WooCommerce, PrestaShop, Magento, BigCommerce and Medusa shops on any site and sends them (once per page) as snapshots. Asks for access to all sites; pages that don't match are only inspected locally and never sent. Your server and the stores above are excluded."
+						hint="Recognizes order confirmation and order detail pages of Shopify, WooCommerce, PrestaShop, Magento, BigCommerce and Medusa shops on any site and sends them (short duplicate suppression) as snapshots. Asks for access to all sites; pages that don't match are only inspected locally and never sent. Your server and the stores above are excluded."
 					/>
 					{detectFlash && <div className={cx("py-1 text-[12px]", toneText(detectFlash.tone))}>{detectFlash.text}</div>}
 					<Toggle
 						checked={settings.recorderMode}
-						onChange={(v) => update({ recorderMode: v })}
+						onChange={(v) => update({ recorderMode: v, recorderUntil: v ? Date.now() + 10 * 60000 : 0 })}
 						label={
 							<span className="flex items-center gap-2">
-								Recorder / debug mode {settings.recorderMode && <StatusPill tone="warn">on</StatusPill>}
+								Record for 10 minutes {settings.recorderMode && <StatusPill tone="warn">on</StatusPill>}
 							</span>
 						}
-						hint="Sends EVERY JSON response and a snapshot of EVERY page on enabled store domains. Use briefly to collect fixtures for improving server parsers, then turn it off."
+						hint="Also sends unrecognized JSON responses and page snapshots on enabled store domains. Use briefly to collect fixtures for improving server parsers, then turn it off. Known irrelevant endpoints stay excluded."
 					/>
 				</div>
 			</Panel>
@@ -287,10 +278,39 @@ export function Options() {
 						hint="AliExpress, DigiKey and Alibaba render orders in the browser. When on, an inactive tab waits up to 20 s for visible order data and queues a snapshot before closing. An unready page stops that store for the current run. While off, these detail requests wait on the server."
 					/>
 				</div>
+				<div className="grid grid-cols-2 gap-2">
+					{STORES.map((store) => (
+						<Toggle
+							key={store.id}
+							checked={Boolean(settings.backgroundStores[store.id])}
+							label={`Allow ${store.label} detail requests`}
+							onChange={(v) => update({ backgroundStores: { ...settings.backgroundStores, [store.id]: v } })}
+						/>
+					))}
+				</div>
 				<EnrichmentDiagnostics recorderMode={settings.recorderMode} />
 			</Panel>
 
 			<Panel title="Outbox & history">
+				{summary.held > 0 && (
+					<p className="text-xs">
+						{summary.held} held for other destinations. Reconnect the original account to resume.
+					</p>
+				)}
+				{summary.legacy > 0 && (
+					<div className="mb-2 text-xs text-warn">
+						{summary.legacy} old uploads lack a verified destination. They will stay local. Recapture important orders
+						before discarding.{" "}
+						<Button
+							variant="danger"
+							onClick={() => {
+								if (confirm("Delete unbound uploads permanently?")) void sendToBackground("outbox/legacy", null);
+							}}
+						>
+							Discard unbound
+						</Button>
+					</div>
+				)}
 				<div className="flex flex-wrap items-center gap-3">
 					<span className="text-[12px] text-muted">
 						<Label>Pending</Label> <Mono>{summary.pending}</Mono> <Label className="ml-2">Failed</Label>{" "}

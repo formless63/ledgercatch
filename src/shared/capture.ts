@@ -87,7 +87,19 @@ export const capturePayloadSchema = z.discriminatedUnion("type", [
 ]);
 export type CapturePayload = z.infer<typeof capturePayloadSchema>;
 
+export const clientSchema = z.object({
+	account: z.string().regex(/^[a-f0-9]{64}$/),
+	installation: z.string().uuid(),
+	build: z.string().regex(/^[a-f0-9]{12}$/),
+	recorder: z.boolean(),
+});
+export const detailLeaseSchema = z.object({
+	id: z.string().uuid(),
+	lease: z.string().uuid(),
+});
 export const captureEnvelopeSchema = z.object({
+	client: clientSchema.optional(),
+	detail: detailLeaseSchema.optional(),
 	schemaVersion: z.literal(CAPTURE_SCHEMA_VERSION),
 	/** Client-generated UUID; the server treats repeats as idempotent. */
 	captureId: z.string().uuid(),
@@ -107,6 +119,7 @@ export type CaptureEnvelope = z.infer<typeof captureEnvelopeSchema>;
 export type CaptureEnvelopeInput = z.input<typeof captureEnvelopeSchema>;
 
 export const captureResponseSchema = z.object({
+	canonicalId: z.string().uuid(),
 	captureId: z.string().uuid(),
 	/** "accepted" for new captures, "duplicate" when the same content was seen before. */
 	status: z.enum(["accepted", "duplicate"]),
@@ -127,6 +140,8 @@ export type DocumentKind = z.infer<typeof documentKindSchema>;
  * request; the binary goes in the `file` field.
  */
 export const documentUploadMetaSchema = z.object({
+	client: clientSchema.optional(),
+	requestId: z.string().uuid().optional(),
 	source: storeIdSchema,
 	/** Store order number the document belongs to, when known. */
 	externalOrderId: z.string().max(120).optional(),
@@ -139,7 +154,36 @@ export const documentUploadMetaSchema = z.object({
 export type DocumentUploadMeta = z.infer<typeof documentUploadMetaSchema>;
 
 /** GET /api/v1/extension/status — key check + what the server already knows. */
+export const documentUploadResponseSchema = z.object({
+	requestId: z.string().uuid().optional(),
+	documentId: z.string().uuid(),
+	duplicate: z.boolean(),
+	orderId: z.string().uuid().nullable(),
+});
 export const extensionStatusSchema = z.object({
+	account: clientSchema.shape.account,
+	capabilities: z.object({
+		capturesWrite: z.boolean(),
+		ordersRead: z.boolean(),
+	}),
+	lastAccepted: z
+		.object({ at: z.string(), build: z.string(), recorder: z.boolean() })
+		.nullable(),
+	receipts: z.array(
+		z.object({
+			requestId: z.string().uuid(),
+			canonicalId: z.string().uuid(),
+			outcome: z.enum([
+				"accepted",
+				"parsed",
+				"needs_review",
+				"attached",
+				"stored",
+			]),
+			orderIds: z.array(z.string().uuid()),
+			message: z.string().optional(),
+		}),
+	),
 	appName: z.string(),
 	user: z.object({ name: z.string(), email: z.string() }),
 	serverTime: z.string(),
@@ -174,6 +218,7 @@ export const MAX_ENRICHMENT_CLAIM = 20;
 
 /** One page the extension should fetch. */
 export const enrichmentTaskSchema = z.object({
+	lease: z.string().uuid(),
 	id: z.string().uuid(),
 	source: storeIdSchema,
 	externalOrderId: z.string().max(120),
@@ -205,6 +250,8 @@ export type EnrichmentResultStatus = z.infer<
 
 /** POST /api/v1/enrichment/{id}/result */
 export const enrichmentResultRequestSchema = z.object({
+	lease: z.string().uuid(),
+	defer: z.boolean().optional(),
 	status: enrichmentResultStatusSchema,
 	/** Capture queued with the fetched page, when there was one. */
 	captureId: z.string().uuid().optional(),

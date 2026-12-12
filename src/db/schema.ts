@@ -161,6 +161,7 @@ export {
 export * from "../features/backup/schema";
 export {
 	enrichmentTasks,
+	extensionReceipts,
 	imports,
 	importTemplates,
 	ingressSources,

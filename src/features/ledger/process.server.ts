@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { db } from "#/db";
 import { maybeQueueEnrichment } from "#/features/ingress/enrichment/queue.server";
+import { settleDetailReceiptsForOwner } from "#/features/ingress/enrichment/receipts.server";
 import { parseCaptureByKind } from "#/features/ingress/kinds.server";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
 import { extractWithAi } from "#/features/parsing/ai-extract.server";
@@ -303,6 +304,7 @@ export async function processCapture(captureId: string) {
 					parsedAt: new Date(),
 				})
 				.where(eq(captures.id, captureId));
+			await settleDetailReceiptsForOwner(tx, capture.ownerId, captureId);
 		});
 		void emitCaptureFailed(captureId);
 		publishLedgerEvent(capture.ownerId, { type: "capture", captureId });
@@ -310,6 +312,7 @@ export async function processCapture(captureId: string) {
 	}
 
 	const source = capture.source;
+	const holds: string[] = [];
 	const touched: Array<{
 		orderId: string;
 		created: boolean;
@@ -339,6 +342,13 @@ export async function processCapture(captureId: string) {
 				captureId,
 			);
 			touched.push({ ...outcome, externalOrderId: order.externalOrderId });
+			if (
+				"reviewReason" in outcome &&
+				typeof outcome.reviewReason === "string"
+			) {
+				holds.push(outcome.reviewReason);
+				continue;
+			}
 			if (outcome.created) {
 				await audit(
 					tx,
@@ -378,16 +388,22 @@ export async function processCapture(captureId: string) {
 		await tx
 			.update(captures)
 			.set({
-				status: touched.length ? "parsed" : "no_orders",
-				error: result.warnings.length
-					? result.warnings.join("\n").slice(0, 2000)
-					: null,
+				status: holds.length
+					? "needs_review"
+					: touched.length
+						? "parsed"
+						: "no_orders",
+				error:
+					holds.length || result.warnings.length
+						? [...holds, ...result.warnings].join("\n").slice(0, 2000)
+						: null,
 				parserId,
 				parserVersion: version,
 				ordersFound: touched.length,
 				parsedAt: new Date(),
 			})
 			.where(eq(captures.id, captureId));
+		await settleDetailReceiptsForOwner(tx, capture.ownerId, captureId);
 	});
 
 	for (const order of touched)
