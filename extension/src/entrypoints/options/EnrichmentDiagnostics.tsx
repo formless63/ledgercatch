@@ -55,7 +55,7 @@ export function EnrichmentDiagnostics({ recorderMode }: { recorderMode: boolean 
 			<p>
 				Recorder mode saved the latest empty response ({diagnostic.source}, {diagnostic.via}
 				{diagnostic.truncated ? ", truncated" : ""}). Raw page HTML may contain personal account data. It stays in this
-				extension, is never uploaded as an order, and expires after 24 hours. Turning recorder mode off clears it.
+				extension, is never uploaded as an order, and expires within 10 minutes. Turning recorder mode off clears it.
 			</p>
 			<div className="flex gap-2">
 				<Button
