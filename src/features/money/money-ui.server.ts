@@ -11,7 +11,6 @@ import {
 	getReimbursementsConvertedForOwner,
 } from "./insights.server";
 import {
-	confirmAllAboveForOwner,
 	confirmMatchesForOwner,
 	createOrderFromTransactionForOwner,
 	getReconcileDataForOwner,
@@ -95,17 +94,14 @@ export async function getReconcileData(
 export async function rerunReconciliation() {
 	return runReconciliation(await owner());
 }
-export async function confirmMatches(matchIds: string[]) {
-	return confirmMatchesForOwner(await owner(), matchIds);
+export async function confirmMatches(input: inputs.ReviewedMatches) {
+	return confirmMatchesForOwner(await owner(), input);
 }
-export async function confirmAllAbove(minScore: number) {
-	return confirmAllAboveForOwner(await owner(), minScore);
+export async function rejectMatch(input: inputs.ReviewedMatches) {
+	return rejectMatchForOwner(await owner(), input);
 }
-export async function rejectMatch(matchId: string) {
-	return rejectMatchForOwner(await owner(), matchId);
-}
-export async function unmatchTransaction(transactionId: string) {
-	return unmatchTransactionForOwner(await owner(), transactionId);
+export async function unmatchTransaction(input: inputs.ReviewedMatches) {
+	return unmatchTransactionForOwner(await owner(), input);
 }
 export async function setTransactionsIgnored(
 	input: z.output<typeof inputs.ignoreInput>,

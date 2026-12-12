@@ -30,11 +30,14 @@ export const reconcileFilterInput = z.object({
 });
 
 export const matchIdsInput = z.object({
-	matchIds: z.array(id).min(1).max(500),
+	paymentMethodId: id.nullable(),
+	matches: z
+		.array(z.object({ id, version: z.string().min(1).max(100) }))
+		.min(1)
+		.max(300),
+	minScore: z.number().min(0.5).max(1).optional(),
 });
-export const confirmAboveInput = z.object({
-	minScore: z.number().min(0.5).max(1),
-});
+export type ReviewedMatches = z.output<typeof matchIdsInput>;
 export const idInput = z.object({ id });
 export const ignoreInput = z.object({
 	transactionIds: z.array(id).min(1).max(500),

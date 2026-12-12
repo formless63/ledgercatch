@@ -7,7 +7,6 @@ import { z } from "zod";
 import {
 	acceptTaxInput,
 	allocationIdInput,
-	confirmAboveInput,
 	convertedInsightsInput,
 	createOrderFromTxInput,
 	entitySettingsInput,
@@ -50,19 +49,15 @@ export const rerunReconciliation = createServerFn({ method: "POST" }).handler(
 
 export const confirmMatches = createServerFn({ method: "POST" })
 	.validator(matchIdsInput)
-	.handler(async ({ data }) => (await money()).confirmMatches(data.matchIds));
-
-export const confirmAllAbove = createServerFn({ method: "POST" })
-	.validator(confirmAboveInput)
-	.handler(async ({ data }) => (await money()).confirmAllAbove(data.minScore));
+	.handler(async ({ data }) => (await money()).confirmMatches(data));
 
 export const rejectMatch = createServerFn({ method: "POST" })
-	.validator(idInput)
-	.handler(async ({ data }) => (await money()).rejectMatch(data.id));
+	.validator(matchIdsInput)
+	.handler(async ({ data }) => (await money()).rejectMatch(data));
 
 export const unmatchTransaction = createServerFn({ method: "POST" })
-	.validator(idInput)
-	.handler(async ({ data }) => (await money()).unmatchTransaction(data.id));
+	.validator(matchIdsInput)
+	.handler(async ({ data }) => (await money()).unmatchTransaction(data));
 
 export const setTransactionsIgnored = createServerFn({ method: "POST" })
 	.validator(ignoreInput)

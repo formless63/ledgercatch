@@ -27,13 +27,13 @@ import {
 import { errorMessage } from "#/components/captures/drawer";
 import { useBootstrap, useInvalidateLedger } from "#/features/ledger/hooks";
 import {
-	confirmAllAbove,
 	confirmMatches,
 	createOrderFromTransaction,
 	deleteStatementImport,
 	getReconcileData,
 	rejectMatch,
 	rerunReconciliation,
+	setStatementCard,
 	setTransactionsIgnored,
 	unmatchTransaction,
 } from "#/features/money/money.functions";
@@ -91,22 +91,29 @@ export function ReconcilePage({
 	const data = useQuery({
 		queryKey: moneyKeys.reconcile(filter),
 		queryFn: () => getReconcileData({ data: filter }),
-		placeholderData: (previous) => previous,
 	});
 
+	type ReviewRow = { id: string; version: string };
+	const selection = (rows: ReviewRow[], minScore?: number) => ({
+		paymentMethodId: card,
+		matches: rows.map(({ id, version }) => ({ id, version })),
+		minScore,
+	});
 	const confirm = useMoneyMutation(
-		(matchIds: string[]) => confirmMatches({ data: { matchIds } }),
-		(r) => `Confirmed ${r.confirmed}`,
+		(input: ReturnType<typeof selection>) => confirmMatches({ data: input }),
+		(r) => `Confirmed ${r.confirmed} transactions`,
 	);
-	const confirmHigh = useMoneyMutation(
-		() => confirmAllAbove({ data: { minScore: 0.9 } }),
-		(r) => `Confirmed ${r.confirmed} high-confidence matches`,
+	const reject = useMoneyMutation((rows: ReviewRow[]) =>
+		rejectMatch({ data: selection(rows) }),
 	);
-	const reject = useMoneyMutation((id: string) =>
-		rejectMatch({ data: { id } }),
+	const unmatch = useMoneyMutation(
+		(rows: ReviewRow[]) => unmatchTransaction({ data: selection(rows) }),
+		(r) => `Reopened ${r.changed} transactions`,
 	);
-	const unmatch = useMoneyMutation((id: string) =>
-		unmatchTransaction({ data: { id } }),
+	const changeCard = useMoneyMutation(
+		(input: { importId: string; paymentMethodId: string | null }) =>
+			setStatementCard({ data: input }),
+		() => "Card and transaction identities updated",
 	);
 	const ignore = useMoneyMutation(
 		(input: { ids: string[]; ignored: boolean }) =>
@@ -163,6 +170,17 @@ export function ReconcilePage({
 		suggestionGroups.set(key, [...(suggestionGroups.get(key) ?? []), row]);
 	}
 
+	const highGroups = [...suggestionGroups.values()].filter((group) =>
+		group.every((row) => row.score >= 0.9 && row.groupSize === group.length),
+	);
+	const reviewed = highGroups.flat();
+	const splits = highGroups.filter((group) => group[0]?.groupKey).length;
+	const undoGroup = (row: NonNullable<typeof d>["confirmed"][number]) =>
+		row.groupKey
+			? (d?.confirmed ?? []).filter(
+					(m) => m.groupKey === row.groupKey && m.orderId === row.orderId,
+				)
+			: [row];
 	return (
 		<div className="flex min-h-full flex-col">
 			<PageHeader
@@ -308,11 +326,12 @@ export function ReconcilePage({
 							action={
 								<Button
 									size="xs"
-									disabled={!suggestionGroups.size || confirmHigh.isPending}
-									onClick={() => confirmHigh.mutate(undefined)}
+									disabled={!reviewed.length || confirm.isPending}
+									onClick={() => confirm.mutate(selection(reviewed, 0.9))}
 								>
 									<IconCheck />
-									Confirm all ≥ 90%
+									Confirm ≥ 90% · {reviewed.length} transactions · {splits}{" "}
+									splits
 								</Button>
 							}
 						>
@@ -341,6 +360,12 @@ export function ReconcilePage({
 													className="border-t border-border align-top"
 												>
 													<td className="px-3 py-1.5">
+														{group.length !== first.groupSize && (
+															<p>
+																Partial split · review all cards or narrow the
+																results
+															</p>
+														)}
 														{group.map((row) => (
 															<div
 																key={row.id}
@@ -420,7 +445,11 @@ export function ReconcilePage({
 															<Button
 																size="xs"
 																variant="primary"
-																onClick={() => confirm.mutate([first.id])}
+																disabled={
+																	group.length !== first.groupSize ||
+																	confirm.isPending
+																}
+																onClick={() => confirm.mutate(selection(group))}
 															>
 																<IconCheck />
 																Confirm
@@ -428,7 +457,11 @@ export function ReconcilePage({
 															<Button
 																size="xs"
 																variant="ghost"
-																onClick={() => reject.mutate(first.id)}
+																disabled={
+																	group.length !== first.groupSize ||
+																	reject.isPending
+																}
+																onClick={() => reject.mutate(group)}
 																aria-label="Reject"
 															>
 																<IconX />
@@ -742,7 +775,24 @@ export function ReconcilePage({
 													<Tag>{row.presetId ?? row.format}</Tag>
 												</td>
 												<td className="px-3 text-muted-foreground">
-													{cardLabel(row.paymentMethodId)}
+													<Select
+														aria-label={`Card for ${row.fileName}`}
+														value={row.paymentMethodId ?? ""}
+														disabled={changeCard.isPending}
+														onChange={(event) =>
+															changeCard.mutate({
+																importId: row.id,
+																paymentMethodId: event.target.value || null,
+															})
+														}
+													>
+														<option value="">Unknown card</option>
+														{bootstrap?.paymentMethods.map((m) => (
+															<option key={m.id} value={m.id}>
+																{cardLabel(m.id)}
+															</option>
+														))}
+													</Select>
 													{row.accountHint &&
 														!row.paymentMethodId &&
 														` (acct ··${row.accountHint})`}
@@ -825,10 +875,18 @@ export function ReconcilePage({
 													<Button
 														size="xs"
 														variant="ghost"
-														onClick={() => unmatch.mutate(row.transactionId)}
+														disabled={
+															undoGroup(row).length !== row.groupSize ||
+															unmatch.isPending
+														}
+														onClick={() => unmatch.mutate(undoGroup(row))}
 													>
 														<IconArrowBackUp />
-														Undo
+														{undoGroup(row).length !== row.groupSize
+															? "Partial split"
+															: row.groupKey
+																? `Undo split (${row.groupSize})`
+																: "Undo"}
 													</Button>
 												</td>
 											</tr>

@@ -3,7 +3,7 @@
  * encoding / delimiter / XLSX handling) → idempotent insert → reconcile.
  */
 import { createHash } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "#/db";
 import {
 	decodeText,
@@ -95,14 +95,36 @@ function accountKey(paymentMethodId: string | null, hint: string | null) {
 	return paymentMethodId ?? (hint ? `acct:${hint}` : "unknown");
 }
 
+async function resolveCard(
+	ownerId: string,
+	input: StatementInput,
+	hint: string | null,
+) {
+	if (input.paymentMethodId)
+		return ownedPaymentMethod(ownerId, input.paymentMethodId);
+	const previous = await db
+		.selectDistinct({ id: statementImports.paymentMethodId })
+		.from(statementImports)
+		.where(
+			and(
+				eq(statementImports.ownerId, ownerId),
+				eq(statementImports.sha256, sha256(input.bytes)),
+			),
+		);
+	if (previous.length === 1 && previous[0]?.id) return previous[0].id;
+	return paymentMethodForHint(ownerId, hint);
+}
+
 export async function previewStatementForOwner(
 	ownerId: string,
 	input: StatementInput,
 ) {
 	const parsed = await readStatementFile(input.bytes, input.fileName, input);
-	const suggestedPaymentMethodId = input.paymentMethodId
-		? await ownedPaymentMethod(ownerId, input.paymentMethodId)
-		: await paymentMethodForHint(ownerId, parsed.accountHint);
+	const suggestedPaymentMethodId = await resolveCard(
+		ownerId,
+		input,
+		parsed.accountHint,
+	);
 	const hashes = transactionIdentities(
 		parsed.rows,
 		accountKey(suggestedPaymentMethodId, parsed.accountHint),
@@ -162,9 +184,7 @@ export async function importStatementForOwner(
 		throw new ImportFileError(
 			parsed.errors[0]?.message ?? "No transactions found in the file",
 		);
-	const paymentMethodId = input.paymentMethodId
-		? await ownedPaymentMethod(ownerId, input.paymentMethodId)
-		: await paymentMethodForHint(ownerId, parsed.accountHint);
+	const paymentMethodId = await resolveCard(ownerId, input, parsed.accountHint);
 	const identities = transactionIdentities(
 		parsed.rows,
 		accountKey(paymentMethodId, parsed.accountHint),
@@ -192,7 +212,7 @@ export async function importStatementForOwner(
 			importId: created.id,
 			paymentMethodId,
 			postedDate: row.date,
-			description: row.description.slice(0, 500),
+			description: row.description,
 			merchantKey: normalizeMerchant(row.description).key,
 			amountMinor: row.amountMinor,
 			currency: row.currency,
@@ -223,7 +243,12 @@ export async function importStatementForOwner(
 				insertedCount: inserted,
 				duplicateCount: values.length - inserted,
 			})
-			.where(eq(statementImports.id, created.id));
+			.where(
+				and(
+					eq(statementImports.id, created.id),
+					eq(statementImports.ownerId, ownerId),
+				),
+			);
 		return {
 			importId: created.id,
 			inserted,
@@ -264,7 +289,14 @@ export async function deleteStatementImportForOwner(
 				),
 			)
 			.returning({ id: statementTransactions.id });
-		await tx.delete(statementImports).where(eq(statementImports.id, importId));
+		await tx
+			.delete(statementImports)
+			.where(
+				and(
+					eq(statementImports.id, importId),
+					eq(statementImports.ownerId, ownerId),
+				),
+			);
 		return { removed: removed.length };
 	});
 }
@@ -278,26 +310,74 @@ export async function setStatementCardForOwner(
 		? await ownedPaymentMethod(ownerId, input.paymentMethodId)
 		: null;
 	await db.transaction(async (tx) => {
-		const updated = await tx
-			.update(statementImports)
-			.set({ paymentMethodId })
-			.where(
-				and(
-					eq(statementImports.id, input.importId),
-					eq(statementImports.ownerId, ownerId),
-				),
-			)
-			.returning({ id: statementImports.id });
-		if (!updated.length) throw new Error("NOT_FOUND");
-		await tx
-			.update(statementTransactions)
-			.set({ paymentMethodId, updatedAt: new Date() })
+		const scope = and(
+			eq(statementImports.id, input.importId),
+			eq(statementImports.ownerId, ownerId),
+		);
+		const [statement] = await tx
+			.select()
+			.from(statementImports)
+			.where(scope)
+			.for("update");
+		if (!statement) throw new Error("NOT_FOUND");
+		const rows = await tx
+			.select()
+			.from(statementTransactions)
 			.where(
 				and(
 					eq(statementTransactions.ownerId, ownerId),
 					eq(statementTransactions.importId, input.importId),
 				),
-			);
+			)
+			.orderBy(asc(statementTransactions.id))
+			.for("update");
+		// Recover the original occurrence suffix even when another import already
+		// owned earlier occurrences. Reject collisions, never drop matched rows.
+		const items = rows.map((row) => ({
+			...row,
+			date: row.postedDate,
+			externalId: row.externalId ?? undefined,
+		}));
+		const before = accountKey(statement.paymentMethodId, statement.accountHint);
+		const after = accountKey(paymentMethodId, statement.accountHint);
+		const hashes = transactionIdentities(items, after);
+		const occurrences = new Map<string, Map<string, number>>();
+		const updates: Record<string, string> = {};
+		for (const [i, row] of rows.entries()) {
+			const identity = hashes[i];
+			if (!identity) throw new Error("Missing transaction identity");
+			if (row.externalId) updates[row.id] = sha256(identity);
+			else {
+				const base = identity.slice(0, identity.lastIndexOf("|"));
+				const previousBase = `row|${before}${base.slice(4 + after.length)}`;
+				let lookup = occurrences.get(base);
+				if (!lookup) {
+					lookup = new Map();
+					occurrences.set(base, lookup);
+				}
+				let ordinal = lookup.get(row.hash);
+				// In a partial import an earlier occurrence may have been skipped.
+				const upperBound = Math.min(
+					statement.rowCount,
+					rows.length + statement.duplicateCount,
+				);
+				for (let n = lookup.size + 1; !ordinal && n <= upperBound; n++) {
+					const hash = sha256(`${previousBase}|${n}`);
+					lookup.set(hash, n);
+					if (hash === row.hash) ordinal = n;
+				}
+				if (!ordinal)
+					throw new Error(
+						"Cannot verify this statement’s original row identities. Reimport the original statement to review it.",
+					);
+				updates[row.id] = sha256(`${base}|${ordinal}`);
+			}
+		}
+		await tx.update(statementImports).set({ paymentMethodId }).where(scope);
+		if (rows.length)
+			await tx.execute(sql`update statement_transactions as t set payment_method_id=${paymentMethodId}, updated_at=now(),hash=rekey.value
+ from jsonb_each_text(${JSON.stringify(updates)}::jsonb) as rekey
+ where t.owner_id=${ownerId} and t.import_id=${input.importId} and t.id=rekey.key::uuid`);
 	});
 	return runReconciliation(ownerId, input.importId);
 }
