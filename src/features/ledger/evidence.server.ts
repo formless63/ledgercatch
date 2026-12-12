@@ -209,7 +209,7 @@ export async function existingDocumentsForOwner(
 				q
 					? ilike(
 							documents.fileName,
-							`%${q.replace(/[\\%_]/g, (x) => "\\" + x)}%`,
+							`%${q.replace(/[\\%_]/g, (x) => `\\${x}`)}%`,
 						)
 					: undefined,
 			),
