@@ -26,6 +26,7 @@ import {
 	deleteImport,
 	getImport,
 	listImports,
+	reviewImport,
 } from "#/features/ingress/imports/imports-ui.functions";
 import { cn } from "#/lib/utils";
 import { STORE_IDS, type StoreId } from "#/shared/capture";
@@ -63,7 +64,8 @@ export function SpreadsheetImportPage({
 		queryFn: () => listImports(),
 		refetchInterval: (query) =>
 			query.state.data?.some(
-				(i) => i.status === "mapped" || i.status === "processing",
+				(i) =>
+					i.status === "mapped" || i.status === "processing" || i.staged > 0,
 			)
 				? 3000
 				: 30_000,
@@ -199,7 +201,9 @@ function SelectedImport({ id, onClose }: { id: string; onClose: () => void }) {
 		queryKey: importKeys.one(id),
 		queryFn: () => getImport({ data: { id } }),
 		refetchInterval: (q) =>
-			q.state.data?.status === "mapped" || q.state.data?.status === "processing"
+			q.state.data?.status === "mapped" ||
+			q.state.data?.status === "processing" ||
+			q.state.data?.staged
 				? 2000
 				: false,
 	});
@@ -244,7 +248,21 @@ function SelectedImport({ id, onClose }: { id: string; onClose: () => void }) {
 			<div className="flex flex-wrap items-center gap-2 rounded border border-border bg-card px-3 py-2">
 				<IconFileSpreadsheet className="size-4 text-muted-foreground" />
 				<span className="truncate text-sm font-semibold">{data.fileName}</span>
-				<Tag tone={STATUS_TONES[data.status] ?? "neutral"}>{data.status}</Tag>
+				<Tag
+					tone={
+						data.possibleDuplicates
+							? "warning"
+							: data.staged
+								? "info"
+								: (STATUS_TONES[data.status] ?? "neutral")
+					}
+				>
+					{data.possibleDuplicates
+						? "Review"
+						: data.staged
+							? "Staged"
+							: data.status}
+				</Tag>
 				{data.detected && (
 					<Tag
 						tone={data.detected.kind === "template" ? "primary" : "info"}
@@ -302,7 +320,12 @@ function SelectedImport({ id, onClose }: { id: string; onClose: () => void }) {
 			)}
 
 			{data.status === "done" && !editing && (
-				<ImportResult data={data} onRemap={() => setEditing(true)} />
+				<>
+					<ImportResult data={data} onRemap={() => setEditing(true)} />
+					{data.review.length > 0 && data.runId && (
+						<DuplicateReview key={data.runId} data={data} runId={data.runId} />
+					)}
+				</>
 			)}
 
 			{showEditor && (
@@ -319,6 +342,87 @@ function SelectedImport({ id, onClose }: { id: string; onClose: () => void }) {
 	);
 }
 
+function DuplicateReview({
+	data,
+	runId,
+}: {
+	data: Awaited<ReturnType<typeof getImport>>;
+	runId: string;
+}) {
+	const client = useQueryClient();
+	const [choices, setChoices] = useState<Record<number, "skip" | "keep">>({});
+	const save = useMutation({
+		mutationFn: () =>
+			reviewImport({
+				data: {
+					id: data.id,
+					runId,
+					decisions: Object.entries(choices).map(([row, decision]) => ({
+						row: Number(row),
+						decision,
+					})),
+				},
+			}),
+		onSuccess: () =>
+			client.invalidateQueries({ queryKey: ["ledger", "imports"] }),
+		onError: (e) => toast.error(errorMessage(e)),
+	});
+	return (
+		<Panel
+			title={`${data.review.length} possible duplicate purchases`}
+			action={
+				<Button
+					size="xs"
+					disabled={save.isPending || !Object.keys(choices).length}
+					onClick={() => save.mutate()}
+				>
+					Apply {Object.keys(choices).length} decisions
+				</Button>
+			}
+		>
+			<p className="mb-2 text-xs">
+				Rows without store order numbers are held for review when they match a
+				different file. Review up to 500 at a time.
+			</p>
+			<div className="max-h-80 overflow-y-auto">
+				{data.review.slice(0, 500).map((item) => (
+					<div
+						key={item.row}
+						className="flex items-center justify-between gap-2 border-t py-1 text-xs"
+					>
+						<div>
+							Row {item.row} · {item.description}
+							<br />
+							<Link
+								className="underline"
+								to="/app/captures"
+								search={{ capture: item.previousId }}
+							>
+								Compare with {item.previousFile}
+							</Link>
+						</div>
+						<Select
+							value={choices[item.row] ?? ""}
+							aria-label={`Decision for row ${item.row}`}
+							onChange={(event) => {
+								const next = { ...choices };
+								const choice = event.target.value;
+								if (choice === "keep" || choice === "skip")
+									next[item.row] = choice;
+								else delete next[item.row];
+								setChoices(next);
+							}}
+						>
+							<option value="">Hold for review</option>
+							<option value="keep">Separate purchase</option>
+							<option value="skip">Duplicate</option>
+						</Select>
+					</div>
+				))}
+			</div>
+		</Panel>
+	);
+}
 type ImportRow = Awaited<ReturnType<typeof listImports>>[number];
 
 function ordersLink(row: ImportRow) {
@@ -365,9 +469,14 @@ function ImportResult({
 			}
 			bodyClassName="flex flex-col gap-3"
 		>
-			<div className="grid grid-cols-2 gap-2 md:grid-cols-5">
+			<div className="grid grid-cols-2 gap-2 md:grid-cols-6">
 				<StatTile label="Rows" value={data.rowCount} />
-				<StatTile label="Orders" value={stats?.orders ?? "—"} />
+				<StatTile
+					label="Staged"
+					value={data.staged}
+					hint="Awaiting processing"
+				/>
+				<StatTile label="Rejected" value={data.rejected} />
 				<StatTile
 					label="New orders"
 					value={data.ordersCreated}
@@ -375,9 +484,9 @@ function ImportResult({
 				/>
 				<StatTile label="Updated" value={data.ordersUpdated} tone="primary" />
 				<StatTile
-					label="Unchanged"
+					label="Duplicates"
 					value={stats?.unchanged ?? 0}
-					hint="Already imported"
+					hint="Existing or skipped by review"
 				/>
 			</div>
 			{(stats?.skippedRows ?? 0) > 0 && (
@@ -467,8 +576,8 @@ function ImportHistory({
 								<th className="px-2 text-right font-semibold">Rows</th>
 								<th className="px-2 text-right font-semibold">New</th>
 								<th className="px-2 text-right font-semibold">Updated</th>
-								<th className="px-2 text-right font-semibold">Unchanged</th>
-								<th className="px-2 text-right font-semibold">Errors</th>
+								<th className="px-2 text-right font-semibold">Duplicates</th>
+								<th className="px-2 text-right font-semibold">Rejected</th>
 								<th className="px-2 font-semibold">When</th>
 								<th className="px-3" />
 							</tr>
@@ -497,10 +606,20 @@ function ImportHistory({
 									</td>
 									<td className="px-2">
 										<Tag
-											tone={STATUS_TONES[row.status] ?? "neutral"}
+											tone={
+												row.possibleDuplicates
+													? "warning"
+													: row.staged
+														? "info"
+														: (STATUS_TONES[row.status] ?? "neutral")
+											}
 											title={row.error ?? undefined}
 										>
-											{row.status}
+											{row.possibleDuplicates
+												? `${row.possibleDuplicates} to review`
+												: row.staged
+													? `${row.staged} staged`
+													: row.status}
 										</Tag>
 									</td>
 									<td className="px-2 text-right font-mono tabular-nums">
@@ -518,11 +637,10 @@ function ImportHistory({
 									<td
 										className={cn(
 											"px-2 text-right font-mono tabular-nums",
-											(row.stats?.errorRows ?? 0) > 0 &&
-												"text-red-600 dark:text-red-400",
+											row.rejected > 0 && "text-red-600 dark:text-red-400",
 										)}
 									>
-										{row.stats?.errorRows ?? "—"}
+										{row.rejected}
 									</td>
 									<td className="px-2 font-mono text-muted-foreground">
 										{formatRelative(row.createdAt)}
