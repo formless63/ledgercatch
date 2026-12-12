@@ -37,6 +37,7 @@ export async function openMultipartSink(key: string, contentType: string) {
 	}
 
 	return {
+		uploadId,
 		async write(chunk: Uint8Array) {
 			buffer.push(chunk);
 			buffered += chunk.byteLength;
@@ -49,7 +50,7 @@ export async function openMultipartSink(key: string, contentType: string) {
 			return { bytes: total };
 		},
 		async abort() {
-			await storage.abortMultipartUpload(key, uploadId).catch(() => {});
+			await storage.abortMultipartUpload(key, uploadId);
 		},
 	};
 }

@@ -1,8 +1,4 @@
-/**
- * "Export everything" panel: queue a full ZIP archive (all tables as JSON +
- * CSV plus every stored document), then download it. Mount in Settings:
- * <DataExport />.
- */
+/** Owner ledger archive, with a manifest for omitted files. */
 import {
 	IconArchive,
 	IconDownload,
@@ -69,7 +65,7 @@ export function DataExport() {
 
 	return (
 		<Panel
-			title="Export everything"
+			title="Ledger archive"
 			action={
 				<Button
 					variant="primary"
@@ -83,11 +79,11 @@ export function DataExport() {
 			bodyClassName="flex flex-col gap-3 p-3"
 		>
 			<p className="text-xs text-muted-foreground">
-				One ZIP with every order, item, allocation, claim, entity, category,
-				payment method, rule and capture (metadata) as JSON and CSV, plus all
-				stored invoices and documents. Archives are kept for 7 days. Connector
-				secrets and raw capture snapshots are not included; for full disaster
-				recovery use the operator backups in docs/BACKUP.md.
+				Create a ZIP snapshot of your ledger, payments, claims, refunds, assets,
+				statements, matches, budgets and linked files. Download within seven
+				days. The manifest lists tables, hashes and skipped files. Raw captures,
+				secrets, connector settings and operator history are excluded. See
+				docs/OPERATIONS.md for disaster recovery.
 			</p>
 			{query.isLoading ? (
 				<div className="text-xs text-muted-foreground">Loading…</div>
@@ -113,7 +109,7 @@ export function DataExport() {
 									{formatBytes(archive.sizeBytes ?? 0)} ·{" "}
 									{archive.documentCount} documents
 									{(archive.summary?.skippedDocuments ?? 0) > 0
-										? ` · ${archive.summary?.skippedDocuments} skipped (see manifest)`
+										? ` · ${archive.summary?.skippedDocuments} skipped · Check manifest.json and create another archive to retry`
 										: ""}
 								</span>
 							)}
