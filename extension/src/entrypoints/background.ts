@@ -4,7 +4,7 @@ import { getStatus, lookupOrders } from "@/background/api";
 import { ingestDetected, onPermissionsRemoved, syncDetector } from "@/background/detector";
 import { refreshEnrichmentCount, runEnrichment } from "@/background/enrichment";
 import { FLUSH_ALARM, cancelRun, refreshReceipts, flushOutbox, retryNow } from "@/background/flusher";
-import { refreshSummary } from "@/background/history";
+import { refreshSummary, serialized } from "@/background/history";
 import { ingestCapture, ingestDocument } from "@/background/ingest";
 import { runInvoiceJob, saveVisitedMouserInvoice } from "@/background/invoices";
 import { clearMouserInvoiceOrders } from "@/background/mouser-invoices";
@@ -35,17 +35,18 @@ const handlers: BackgroundHandlers = {
 	},
 
 	"outbox/retry": async (data) => {
-		await retryNow(data?.id);
+		await retryNow(data?.id, data?.scope);
 		return { flushed: true };
 	},
 	"outbox/refresh": async () => {
 		await refreshReceipts();
 		return null;
 	},
-	"outbox/inspect": async ({ id }) => {
+	"outbox/inspect": async ({ id, scope: expected }) => {
 		const scope = destination(await getSettings());
 		const item = await getItem(id);
-		if (!scope || item?.scope !== scope) throw new Error("Upload no longer queued");
+		if (!scope || expected !== scope || item?.scope !== scope || destination(await getSettings()) !== scope)
+			throw new Error("Upload no longer queued");
 		return JSON.stringify(
 			item.type === "capture" ? item.envelope : { ...item.meta, bytes: item.file.size },
 			null,
@@ -76,12 +77,14 @@ const handlers: BackgroundHandlers = {
 					),
 			scope,
 		);
-		await setState("recentHashes", {}, scope);
-		await setState("invoiceJob", null, scope);
-		if (history) {
-			await setState("stats", { day: "", sent: 0 }, scope);
-			await clearMouserInvoiceOrders();
-		}
+		await serialized(async () => {
+			await setState("recentHashes", {}, scope);
+			await setState("invoiceJob", null, scope);
+			if (history) {
+				await setState("stats", { day: "", sent: 0 }, scope);
+				await clearMouserInvoiceOrders(scope);
+			}
+		});
 		await refreshSummary();
 		return { removed: ids.length, transmitted: Boolean(sent) };
 	},
@@ -127,8 +130,8 @@ const handlers: BackgroundHandlers = {
 		return status;
 	},
 	"orders/lookup": async (input) => lookupOrders(await requireActive(destination(await getSettings())), input),
-	"invoices/save": async ({ tabId, source, pageUrl, candidates }) => ({
-		jobId: await runInvoiceJob(tabId, source, pageUrl, candidates),
+	"invoices/save": async ({ tabId, source, pageUrl, candidates, scope }) => ({
+		jobId: await runInvoiceJob(tabId, source, pageUrl, candidates, scope),
 	}),
 
 	"enrichment/run": () => runEnrichment("manual"),

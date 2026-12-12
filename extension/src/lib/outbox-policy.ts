@@ -3,7 +3,7 @@
  *
  * - 2xx                → done
  * - 401/403            → auth: pause the whole queue until the user fixes the key
- * - 409/422 (+ other 4xx except 404/408/429) → permanent: drop item, record error
+ * - 409/422 (+ other 4xx except 404/408/429) → permanent: keep item for manual retry
  * - 404/408/429/5xx/network → retry with exponential backoff + jitter
  */
 

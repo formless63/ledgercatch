@@ -105,3 +105,28 @@ export async function counts(scope: string) {
 	]);
 	return { pending, failed, unconfirmed, legacy, held: total - legacy - pending - failed };
 }
+
+// Page actual queued items independently of the bounded activity log. Read
+// keys first, then project only this page's metadata, never the entire queue.
+export async function unresolvedPage(scope: string, page: number) {
+	if (!scope || scope === "legacy") throw new Error("Verify the original account first");
+	const size = 10;
+	const tx = (await db()).transaction("outbox");
+	const ids = await tx.store.index("scope").getAllKeys(scope);
+	const pages = Math.max(1, Math.ceil(ids.length / size));
+	const current = Math.min(page, pages - 1);
+	const rows = [];
+	for (const id of ids.slice(current * size, (current + 1) * size)) {
+		const item = await tx.store.get(id);
+		if (!item || item.scope !== scope) continue;
+		rows.push({
+			id,
+			label: item.label,
+			at: item.createdAt,
+			status: item.uncertain ? "Unconfirmed" : item.status === "failed" ? "Error" : "Queued",
+			error: item.lastError,
+		});
+	}
+	await tx.done;
+	return { rows, pages, current, total: ids.length };
+}

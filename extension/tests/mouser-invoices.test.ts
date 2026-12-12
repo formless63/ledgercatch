@@ -8,8 +8,10 @@ import {
 	rememberMouserInvoiceOrders,
 } from "@/background/mouser-invoices";
 import { mouserInvoiceOrders, mouserPdfInvoiceNumber } from "@/lib/mouser-invoices";
-import { parseSettings } from "@/lib/settings";
+import { generation } from "@/background/outbox";
+import { destination, getSettings, parseSettings } from "@/lib/settings";
 
+vi.mock("@/background/outbox", () => ({ generation: vi.fn().mockResolvedValue(7) }));
 vi.mock("@/background/ingest", () => ({ ingestDocument: vi.fn().mockResolvedValue("doc"), ingestCapture: vi.fn() }));
 
 const history = {
@@ -37,7 +39,7 @@ beforeEach(async () => {
 				finalUrl: url,
 				contentType: "application/pdf",
 				kind: "binary",
-				base64: "JVBERi0xLjc=",
+				base64: btoa("%PDF-1.7\n12345678\n%%EOF"),
 				size: 8,
 				fileName: null,
 			},
@@ -58,6 +60,8 @@ describe("Mouser PDF navigation", () => {
 		await saveVisitedMouserInvoice(3, url);
 		expect(ingestDocument).toHaveBeenCalledWith(
 			expect.objectContaining({
+				scope: destination(await getSettings()),
+				version: 7,
 				meta: expect.objectContaining({
 					source: "mouser",
 					externalOrderId: "12345678",
@@ -70,8 +74,62 @@ describe("Mouser PDF navigation", () => {
 		expect((vi.mocked(ingestDocument).mock.calls[0]?.[0].file as Blob).type).toBe("application/pdf");
 	});
 	it("deduplicates concurrent completion events after queueing bytes", async () => {
+		await rememberMouserInvoiceOrders(history);
 		await Promise.all([saveVisitedMouserInvoice(3, url), saveVisitedMouserInvoice(3, url)]);
 		expect(ingestDocument).toHaveBeenCalledTimes(1);
+	});
+	it("rejects unmapped, wrong-order and incomplete PDF responses", async () => {
+		await expect(saveVisitedMouserInvoice(3, url)).rejects.toThrow("order unverified");
+		await rememberMouserInvoiceOrders(history);
+		for (const bytes of ["%PDF-1.7 12345678", "%PDF-1.7 87654321 %%EOF"]) {
+			vi.mocked(browser.scripting.executeScript).mockResolvedValueOnce([
+				{
+					result: {
+						ok: true,
+						status: 200,
+						finalUrl: url,
+						contentType: "application/pdf",
+						kind: "binary",
+						base64: btoa(bytes),
+					},
+				},
+			] as never);
+			await expect(saveVisitedMouserInvoice(3, url)).rejects.toThrow();
+		}
+		expect(ingestDocument).not.toHaveBeenCalled();
+	});
+	it("binds queued completion events before a different account becomes active", async () => {
+		await rememberMouserInvoiceOrders(history);
+		let release!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		vi.mocked(browser.scripting.executeScript).mockImplementationOnce(async () => {
+			await blocked;
+			return [
+				{
+					result: {
+						ok: true,
+						status: 200,
+						finalUrl: url,
+						contentType: "application/pdf",
+						kind: "binary",
+						base64: btoa("%PDF-1.7 12345678 %%EOF"),
+					},
+				},
+			] as never;
+		});
+		const first = saveVisitedMouserInvoice(3, url);
+		await vi.waitFor(() => expect(browser.scripting.executeScript).toHaveBeenCalledTimes(1));
+		const second = saveVisitedMouserInvoice(4, url);
+		await vi.waitFor(() => expect(vi.mocked(generation).mock.calls.length).toBeGreaterThanOrEqual(4));
+		await browser.storage.local.set({ settings: { ...(await getSettings()), account: "b".repeat(64) } });
+		await rememberMouserInvoiceOrders(history);
+		release();
+		const result = await Promise.allSettled([first, second]);
+		expect(result.map((x) => x.status)).toEqual(["rejected", "rejected"]);
+		expect(browser.scripting.executeScript).toHaveBeenCalledTimes(1);
+		expect(ingestDocument).not.toHaveBeenCalled();
 	});
 	it("honors passive capture and store settings", async () => {
 		for (const patch of [{ passiveCapture: false }, { stores: { mouser: false } }, { apiKey: "" }]) {

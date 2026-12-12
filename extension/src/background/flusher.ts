@@ -71,7 +71,7 @@ async function flushOnce() {
 				const receipt = await upload(item, settings, controller.signal);
 				if (run !== epoch || version !== (await generation(scope))) return;
 				// Persist confirmation before dropping the sole local payload. Replays use the same request ID.
-				await updateHistory(id, { message: undefined, ...receipt }, scope);
+				await addHistory({ ...historyFor(item), ...receipt }, scope);
 				await deleteItem(id);
 				await bumpSentToday(scope);
 				await setState(
@@ -117,29 +117,29 @@ async function flushOnce() {
 		}
 	}
 }
-export async function retryNow(id?: string) {
-	const scope = destination(await getSettings());
+export async function retryNow(id?: string, expected?: string) {
+	const scope = expected ?? destination(await getSettings());
 	await requireActive(scope);
 	await resetItems(scope, id);
 	await flushOutbox();
 }
+function historyFor(item: OutboxItem) {
+	return {
+		id: item.historyId,
+		at: item.createdAt,
+		type: item.type,
+		kind: item.type === "capture" ? item.envelope.kind : item.meta.kind,
+		source: item.type === "capture" ? item.envelope.source : item.meta.source,
+		pageType: item.type === "capture" ? item.envelope.pageType : undefined,
+		url: item.type === "capture" ? item.envelope.pageUrl : (item.meta.originUrl ?? ""),
+		label: item.label,
+		status: "queued" as const,
+	};
+}
 export async function enqueue(item: OutboxItem, version: number) {
 	await requireActive(item.scope);
 	if (!(await putItem(item, version))) throw new Error("Outbox cleared");
-	await addHistory(
-		{
-			id: item.historyId,
-			at: item.createdAt,
-			type: item.type,
-			kind: item.type === "capture" ? item.envelope.kind : item.meta.kind,
-			source: item.type === "capture" ? item.envelope.source : item.meta.source,
-			pageType: item.type === "capture" ? item.envelope.pageType : undefined,
-			url: item.type === "capture" ? item.envelope.pageUrl : (item.meta.originUrl ?? ""),
-			label: item.label,
-			status: "queued",
-		},
-		item.scope,
-	);
+	await addHistory(historyFor(item), item.scope);
 	await refreshSummary();
 	void flushOutbox();
 }

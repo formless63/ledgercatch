@@ -23,6 +23,6 @@ export async function orderForMouserInvoice(number: string, scope?: string): Pro
 	return map?.[number];
 }
 
-export async function clearMouserInvoiceOrders(): Promise<void> {
-	await browser.storage.local.remove("mouserInvoiceOrders:" + destination(await getSettings()));
+export async function clearMouserInvoiceOrders(scope?: string): Promise<void> {
+	await browser.storage.local.remove("mouserInvoiceOrders:" + (scope ?? destination(await getSettings())));
 }

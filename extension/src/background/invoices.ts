@@ -39,16 +39,23 @@ const TAB_LOAD_TIMEOUT_MS = 45_000;
 const PRINT_SETTLE_MS = 2_000;
 const MAX_INVOICES_PER_JOB = 50;
 
-function updateJob(jobId: string, mutate: (job: InvoiceJob) => InvoiceJob): Promise<void> {
+type Binding = { scope: string; version: number };
+async function checkJob(ctx: Binding) {
+	const settings = await requireActive(ctx.scope);
+	if ((await generation(ctx.scope)) !== ctx.version) throw new Error("Outbox cleared");
+	return settings;
+}
+
+function updateJob(ctx: Binding, jobId: string, mutate: (job: InvoiceJob) => InvoiceJob): Promise<void> {
 	return serialized(async () => {
-		const job = await getState("invoiceJob");
-		if (!job || job.id !== jobId) return;
-		await setState("invoiceJob", mutate(job));
+		const job = await getState("invoiceJob", ctx.scope);
+		if (!job || job.id !== jobId || (await generation(ctx.scope)) !== ctx.version) return;
+		await setState("invoiceJob", mutate(job), ctx.scope);
 	});
 }
 
-function setItem(jobId: string, index: number, patch: Partial<InvoiceJobItem>): Promise<void> {
-	return updateJob(jobId, (job) => ({
+function setItem(ctx: Binding, jobId: string, index: number, patch: Partial<InvoiceJobItem>): Promise<void> {
+	return updateJob(ctx, jobId, (job) => ({
 		...job,
 		items: job.items.map((it, i) => (i === index ? { ...it, ...patch } : it)),
 	}));
@@ -153,7 +160,7 @@ interface HandleContext {
 
 /** Open the invoice page in a background tab; print it to PDF or snapshot its HTML. */
 async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContext): Promise<"queued" | "snapshot"> {
-	await requireActive(ctx.scope);
+	await checkJob(ctx);
 	const tab = await browser.tabs.create({ url: candidate.url, active: false });
 	const tabId = tab.id;
 	if (tabId === undefined) throw new Error("could not open invoice tab");
@@ -162,7 +169,7 @@ async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContex
 		await delay(PRINT_SETTLE_MS);
 		const loaded = await browser.tabs.get(tabId);
 		const finalUrl = loaded.url ?? "";
-		await requireActive(ctx.scope);
+		await checkJob(ctx);
 		checkInvoiceOrigin(ctx.source, ctx.pageUrl, finalUrl);
 		const [res] = await browser.scripting.executeScript({ target: { tabId }, func: grabHtml });
 		const grabbed = res?.result as ReturnType<typeof grabHtml> | undefined;
@@ -174,7 +181,9 @@ async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContex
 
 		if (ctx.canPrint) {
 			try {
+				await checkJob(ctx);
 				const pdf = await printTabToPdf(tabId);
+				verifyPdfInvoice(pdf, "application/pdf", finalUrl, candidate.externalOrderId);
 				if ((await browser.tabs.get(tabId)).url !== finalUrl) throw new Error("Invoice tab changed");
 				if (pdf.byteLength > MAX_DOCUMENT_BYTES) throw new Error("printed PDF too large");
 				await ingestDocument({
@@ -259,13 +268,13 @@ async function handleCandidate(
 	documentKind: DocumentKind,
 	expand: (found: InvoiceCandidate[]) => void,
 ): Promise<InvoiceJobItem["status"]> {
-	await requireActive(ctx.scope);
+	await checkJob(ctx);
 	checkInvoiceOrigin(ctx.source, ctx.pageUrl, candidate.url);
 	if (candidate.format === "html") return captureHtmlInvoice(candidate, ctx);
 
 	let probe = await fetchInTab(tabId, candidate.url);
 	if (!probe.ok && probe.status === 0 && candidate.format !== "index") {
-		await requireActive(ctx.scope);
+		await checkJob(ctx);
 		const fromWorker = await fetchInWorker(candidate.url);
 		if (fromWorker.ok) probe = fromWorker;
 	}
@@ -317,23 +326,25 @@ export async function runInvoiceJob(
 	source: StoreId,
 	pageUrl: string,
 	candidates: InvoiceCandidate[],
+	scope: string,
 ): Promise<string> {
-	const settings = await getSettings();
-	const scope = destination(settings);
-	await requireActive(scope);
 	const version = await generation(scope);
+	const settings = await checkJob({ scope, version });
 	const jobId = crypto.randomUUID();
 	const queue = candidates.slice(0, MAX_INVOICES_PER_JOB);
-	await setState(
-		"invoiceJob",
-		{
-			id: jobId,
-			tabId,
-			startedAt: Date.now(),
-			items: queue.map((c) => ({ url: evidenceUrl(c.url), label: c.label, status: "pending" })),
-		},
-		scope,
-	);
+	await serialized(async () => {
+		await checkJob({ scope, version });
+		await setState(
+			"invoiceJob",
+			{
+				id: jobId,
+				tabId,
+				startedAt: Date.now(),
+				items: queue.map((c) => ({ url: evidenceUrl(c.url), label: c.label, status: "pending" })),
+			},
+			scope,
+		);
+	});
 	const ctx: HandleContext = {
 		scope,
 		version,
@@ -350,14 +361,14 @@ export async function runInvoiceJob(
 			if (destination(await getSettings()) !== scope || (await generation(scope)) !== version) break;
 			const candidate = queue[i];
 			if (!candidate) continue;
-			await setItem(jobId, i, { status: "working" });
+			await setItem(ctx, jobId, i, { status: "working" });
 			try {
 				const status = await handleCandidate(tabId, candidate, ctx, documentKind, (found) => {
 					const room = MAX_INVOICES_PER_JOB - queue.length;
 					const known = new Set(queue.map((q) => q.url));
 					const extra = found.filter((f) => !known.has(f.url)).slice(0, Math.max(0, room));
 					queue.push(...extra);
-					void updateJob(jobId, (job) => ({
+					void updateJob(ctx, jobId, (job) => ({
 						...job,
 						items: [
 							...job.items,
@@ -365,15 +376,15 @@ export async function runInvoiceJob(
 						],
 					}));
 				});
-				await setItem(jobId, i, {
+				await setItem(ctx, jobId, i, {
 					status,
 					message: candidate.format === "index" ? "expanded" : undefined,
 				});
 			} catch (err) {
-				await setItem(jobId, i, { status: "error", message: errorMessage(err).slice(0, 200) });
+				await setItem(ctx, jobId, i, { status: "error", message: errorMessage(err).slice(0, 200) });
 			}
 		}
-		await updateJob(jobId, (job) => ({ ...job, finishedAt: Date.now() }));
+		await updateJob(ctx, jobId, (job) => ({ ...job, finishedAt: Date.now() }));
 	})();
 	return jobId;
 }
@@ -381,34 +392,50 @@ export async function runInvoiceJob(
 /** PDF viewers may not run store content scripts; tab navigation wakes the worker. */
 let visitedInvoiceChain: Promise<unknown> = Promise.resolve();
 
-export function saveVisitedMouserInvoice(tabId: number, url: string): Promise<void> {
-	const next = visitedInvoiceChain.then(() => saveVisitedInvoice(tabId, url));
+export async function saveVisitedMouserInvoice(tabId: number, url: string): Promise<void> {
+	const number = mouserPdfInvoiceNumber(url);
+	if (!number) return;
+	checkInvoiceOrigin("mouser", url, url);
+	// Bind the event before it waits for any earlier tab, not when its turn arrives.
+	const settings = await getSettings();
+	if (settings.paused || !isConfigured(settings) || !settings.passiveCapture || !settings.stores.mouser) return;
+	const scope = destination(settings);
+	const version = await generation(scope);
+	const next = visitedInvoiceChain.then(() => saveVisitedInvoice(tabId, url, number, { scope, version }));
 	visitedInvoiceChain = next.catch(() => undefined);
 	return next;
 }
 
-async function saveVisitedInvoice(tabId: number, url: string): Promise<void> {
-	const number = mouserPdfInvoiceNumber(url);
-	if (!number) return;
-	const settings = await getSettings();
-	if (settings.paused || !isConfigured(settings) || !settings.passiveCapture || !settings.stores.mouser) return;
-	const scope = destination(settings);
+async function saveVisitedInvoice(tabId: number, url: string, number: string, ctx: Binding): Promise<void> {
+	const { scope, version } = ctx;
+	const verify = async () => {
+		const current = await checkJob(ctx);
+		if (!current.passiveCapture || !current.stores.mouser) throw new Error("Automatic store capture disabled");
+	};
+	await verify();
 	const externalOrderId = await orderForMouserInvoice(number, scope);
+	await verify();
 	const candidate: InvoiceCandidate = { url, format: "pdf", label: "Mouser invoice", externalOrderId };
 	let probe = await fetchInTab(tabId, url);
-	if (!probe.ok && probe.status === 0) probe = await fetchInWorker(url);
+	if (!probe.ok && probe.status === 0) {
+		await verify();
+		probe = await fetchInWorker(url);
+	}
 	if (!probe.ok) throw new Error(probe.error);
+	checkInvoiceOrigin("mouser", url, probe.finalUrl);
 	if (mouserPdfInvoiceNumber(probe.finalUrl) !== number) throw new Error("Unexpected invoice redirect");
 	if (probe.kind !== "binary" || !probe.contentType.includes("application/pdf"))
 		throw new Error("Expected a PDF invoice response");
 	const bytes = base64ToBytes(probe.base64);
-	if (new TextDecoder().decode(bytes.subarray(0, 5)) !== "%PDF-") throw new Error("Invalid PDF invoice response");
+	verifyPdfInvoice(bytes, probe.contentType, probe.finalUrl, externalOrderId);
 	const hash = await sha256Hex(`mouser-pdf:${url}:${probe.base64}`);
 	const now = Date.now();
 	const hashes = await getState("recentHashes", scope);
 	if (isRecentDuplicate(hashes, hash, now)) return;
+	await verify();
 	await ingestDocument({
 		scope,
+		version,
 		meta: {
 			source: "mouser",
 			kind: "invoice",
@@ -420,6 +447,7 @@ async function saveVisitedInvoice(tabId: number, url: string): Promise<void> {
 		label: candidate.label,
 	});
 	await serialized(async () => {
+		if ((await generation(scope)) !== version) return;
 		await setState("recentHashes", rememberHash(await getState("recentHashes", scope), hash, now), scope);
 	});
 }
