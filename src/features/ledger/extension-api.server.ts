@@ -228,6 +228,8 @@ export async function uploadDocumentApi(request: Request) {
 		);
 		await receiptForOwner(principal.userId, meta.client, meta.requestId, {
 			documentId: stored.id,
+			documentSource: meta.source,
+			documentExternalOrderId: meta.externalOrderId,
 			duplicate: stored.duplicate,
 		});
 		return Response.json(
