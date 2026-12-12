@@ -6,6 +6,8 @@ A self-hosted purchase ledger for personal spending and small businesses. Captur
 
 The screenshots show fictional demonstration data in the running application.
 
+[Upgrade Chrome, recover queued uploads and review purchases](docs/REVIEW.md)
+
 ## What it does
 
 - Browser extension, email, spreadsheets, documents and mobile receipt capture.
@@ -15,7 +17,7 @@ The screenshots show fictional demonstration data in the running application.
 - Invoice Ninja expense exports and optional explicitly configured HTTP connections.
 - Owner-scoped REST/OpenAPI and MCP APIs, accountant sharing and background jobs.
 
-In the inbox, search item titles, merchants or order numbers and filter by entity, store or missing invoice. Click a checkbox, then Shift-click another to select a range; Shift-click a checked box to clear a range. **Select all shown** selects the current matches (up to 300). Assign an entity or category to the selection, or clear its category. Changing filters clears the selection. Range selection and category assignment also work in the Orders table.
+In the inbox, search item titles, merchants or order numbers and filter by entity, store or missing invoice. Click a checkbox, then Shift-click another to select a range; Shift-click a checked box to clear a range. **Select all shown** selects up to 300 visible matches. **Select all matching** includes the rest of the filtered inbox. Assign an entity or category to the selection, or clear its category. Changing filters clears the selection. Range selection and category assignment also work in the Orders table.
 
 **Refresh details** on a supported order queues a fresh store-page capture through the browser extension, including retries of finished or failed fetches. Keep the extension connected and sign in to the store; work already queued or in progress is preserved. The action appears in the inbox inspector and full order detail when a supported store detail URL is available.
 
@@ -25,7 +27,7 @@ For unused, unpaid seller drafts or cancelled purchases, select **Ignore** to re
 
 The **Payments** panel in the inbox inspector and order detail records deposits, balance payments and other amounts already paid, with dates, methods and references. It shows recorded paid, remaining and overpaid amounts; void mistaken records to retain their history. No records means payment information is unknown, rather than unpaid. Entries are manual: status labels and totals never infer a payment, and recording one does not send money. These records do not change the order cost, reimbursement allocations or statement reconciliation; refunds remain separate.
 
-Different items can have different categories: use the per-item selectors in full order detail. A blank item category inherits the order category. The Orders category filter refers to the order category, rather than item overrides. Some entity-level allocation/reporting views use one category per entity; item overrides remain stored individually.
+Different items can have different categories: use the per-item selectors in full order detail. A blank item category inherits the order category. The Orders category filter refers to the order category, rather than item overrides. Entity allocations retain category splits. Shared CSV downloads show one row per category with gross, refunded and net amounts.
 
 ![Synthetic spending insights](docs/images/insights.png)
 
