@@ -121,7 +121,9 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 		await expect(page).toHaveURL(`${baseURL}/app`);
 
 		const confirmReview = async () => {
-			await page.getByRole("button", { name: "Apply reviewed changes" }).click();
+			await page
+				.getByRole("button", { name: "Apply reviewed changes" })
+				.click();
 			await expect(
 				page.getByRole("dialog", { name: "Review changes" }),
 			).toBeHidden();
@@ -436,6 +438,10 @@ test("inbox ranges, filtered bulk assignment and individual detail refresh", asy
 			.getByRole("button", { name: "Ignore", exact: true })
 			.first()
 			.click();
+		const review = page.getByRole("dialog", { name: "Review changes" });
+		await expect(review).toContainText("1 scanned · 1 matched · 1 will change");
+		await expect(review).toContainText("Review state · inbox → ignored");
+		await confirmReview();
 		await expect(boxes()).toHaveCount(0);
 		await expect
 			.poll(
