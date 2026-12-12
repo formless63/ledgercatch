@@ -3,7 +3,9 @@
  * insights and reimbursement claims can use net amounts. Allocations
  * themselves stay gross (computed by ledger/allocation.ts).
  */
+
 import type { OrderStatus, ParsedOrder } from "#/features/parsing/types";
+import { distribute } from "../ledger/allocation";
 import type { RefundStatus } from "./schema";
 
 export type RefundAllocationInput = {
@@ -47,35 +49,11 @@ function spread(
 	const capacity = open.reduce((sum, t) => sum + t.capacity, 0);
 	if (amount <= 0 || capacity <= 0) return out;
 	const total = Math.min(amount, capacity);
-	const anchor =
-		open.find((t) => t.id === primaryId) ??
-		[...open].sort((a, b) => b.capacity - a.capacity)[0];
-	let assigned = 0;
-	for (const target of open) {
-		if (target.id === anchor?.id) continue;
-		const share = Math.min(
-			target.capacity,
-			Math.round((total * target.capacity) / capacity),
-		);
-		out.set(target.id, share);
-		assigned += share;
-	}
-	if (anchor) {
-		const rest = Math.min(anchor.capacity, total - assigned);
-		out.set(anchor.id, rest);
-		assigned += rest;
-	}
-	// Anchor saturated: push what is left to anyone with spare capacity.
-	let leftover = total - assigned;
-	for (const target of open) {
-		if (leftover <= 0) break;
-		const spare = target.capacity - (out.get(target.id) ?? 0);
-		if (spare <= 0) continue;
-		const take = Math.min(spare, leftover);
-		out.set(target.id, (out.get(target.id) ?? 0) + take);
-		leftover -= take;
-	}
-	return out;
+	return distribute(
+		total,
+		new Map(open.map((t) => [t.id, t.capacity])),
+		primaryId ?? undefined,
+	);
 }
 
 /**

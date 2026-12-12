@@ -13,17 +13,28 @@ export const CLAIM_TONES: Record<string, Tone> = {
 
 export function ClaimActions({
 	status,
+	changed,
 	disabled,
 	onStatus,
 }: {
 	status: string;
+	changed?: boolean;
 	disabled?: boolean;
 	onStatus: (status: ClaimStatus) => void;
 }) {
 	return (
 		<span className="inline-flex gap-1">
 			{(status === "draft" || status === "submitted") && (
-				<Button size="xs" disabled={disabled} onClick={() => onStatus("paid")}>
+				<Button
+					size="xs"
+					disabled={disabled || changed}
+					title={
+						changed
+							? "Refunds changed. Review the claim before resubmitting."
+							: undefined
+					}
+					onClick={() => onStatus("paid")}
+				>
 					<IconCheck />
 					Mark paid
 				</Button>

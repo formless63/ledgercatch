@@ -65,6 +65,7 @@ export function ClaimDrawer({
 					<>
 						<ClaimActions
 							status={claim.status}
+							changed={!!claim.amountChangedAt}
 							disabled={setStatus.isPending}
 							onStatus={(status) => setStatus.mutate(status)}
 						/>
@@ -94,6 +95,31 @@ export function ClaimDrawer({
 							className="ml-auto text-xl font-semibold"
 						/>
 					</div>
+					{!report.snapshotAvailable && (
+						<p className="text-xs text-muted-foreground">
+							Legacy claim. The original lines were not recorded. Current
+							allocations are shown for reference and cannot be drafted.
+						</p>
+					)}
+					{claim.amountChangedAt && (
+						<p
+							role="alert"
+							className="rounded-sm border border-amber-500/40 p-2 text-xs"
+						>
+							Refunds changed after submission. The submitted total stays fixed.{" "}
+							{claim.status === "void"
+								? "This claim is void."
+								: claim.status === "paid"
+									? "Reconcile the payment before reopening for correction."
+									: "Review current amounts below. Void this claim to correct and resubmit it."}
+						</p>
+					)}
+					{report.snapshotAvailable && claim.status !== "void" && (
+						<p className="text-xs text-muted-foreground">
+							Submitted amounts and payment methods are locked. Item and receipt
+							details reflect current records.
+						</p>
+					)}
 					<MetaList
 						items={[
 							{
@@ -188,6 +214,14 @@ export function ClaimDrawer({
 												className="shrink-0"
 											/>
 										</div>
+										{line.currentNetMinor !== line.amountMinor && (
+											<div className="text-xs text-muted-foreground">
+												Current allocation{" "}
+												{line.currentNetMinor === null
+													? "removed"
+													: formatMoney(line.currentNetMinor, line.currency)}
+											</div>
+										)}
 										{line.items.length > 0 && (
 											<div className="mt-0.5 truncate pl-[4.5rem] text-[11px] text-muted-foreground">
 												{line.items
@@ -238,6 +272,12 @@ function ClaimPrint({ report }: { report: Report }) {
 			<header className="mb-4 flex items-start justify-between border-b border-black pb-3">
 				<div>
 					<h1 className="text-xl font-bold">Expense reimbursement claim</h1>
+					{!report.snapshotAvailable && (
+						<p>Legacy claim. Current allocations shown.</p>
+					)}
+					{claim.amountChangedAt && (
+						<p>Refunds changed after submission. Review required.</p>
+					)}
 					<p className="mt-1">
 						<strong>{report.owing?.name ?? "—"}</strong> owes{" "}
 						<strong>{report.payer?.name ?? "—"}</strong> for purchases paid on
@@ -349,7 +389,7 @@ function ClaimPrint({ report }: { report: Report }) {
 					)}
 					<tr className="border-t-2 border-black font-bold">
 						<td colSpan={7} className="py-1.5 text-right">
-							Total due ({lines.length} item{lines.length === 1 ? "" : "s"})
+							Claim total ({lines.length} item{lines.length === 1 ? "" : "s"})
 						</td>
 						<td className="py-1.5 text-right font-mono">
 							{formatMoney(claim.totalMinor, claim.currency)}

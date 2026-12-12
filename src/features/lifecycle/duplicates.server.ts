@@ -17,14 +17,17 @@ import { itemsSearchText } from "#/features/ledger/merge";
 import { audit, recomputeAllocations } from "#/features/ledger/orders.server";
 import {
 	allocations,
+	claimLines,
 	documents,
 	exports,
+	orderAliases,
 	orderCaptures,
 	orderItems,
 	orders,
 	shipments,
 } from "#/features/ledger/schema";
 import { transactionMatches } from "#/features/money/schema";
+import { orderPayments } from "../ledger/payments-schema";
 import {
 	DATE_WINDOW_DAYS,
 	type DuplicateSubject,
@@ -280,10 +283,36 @@ export async function mergeOrdersForOwner(
 			.where(
 				and(eq(orders.ownerId, ownerId), inArray(orders.id, [keepId, dropId])),
 			)
+			.orderBy(orders.id)
 			.for("update");
 		const keep = rows.find((r) => r.id === keepId);
 		const drop = rows.find((r) => r.id === dropId);
 		if (!keep || !drop) throw new Error("NOT_FOUND");
+		if (keep.currency && drop.currency && keep.currency !== drop.currency)
+			throw new Error("Cannot merge different currencies");
+		const [paid] = await tx
+			.select({ id: orderPayments.id })
+			.from(orderPayments)
+			.where(
+				and(
+					eq(orderPayments.ownerId, ownerId),
+					eq(orderPayments.orderId, dropId),
+				),
+			)
+			.limit(1);
+		if (paid)
+			throw new Error(
+				"Keep the order with payment history, including voided payments.",
+			);
+		const [past] = await tx
+			.select({ id: claimLines.claimId })
+			.from(claimLines)
+			.where(
+				and(eq(claimLines.ownerId, ownerId), eq(claimLines.orderId, dropId)),
+			)
+			.limit(1);
+		if (past) throw new Error("Keep the order with claim history.");
+
 		// Order locks block new direct FK links. Lock line items as well so an
 		// asset linked only through orderItemId cannot arrive after the guard.
 		await tx
@@ -370,10 +399,10 @@ export async function mergeOrdersForOwner(
 
 		// Provenance.
 		await tx.execute(sql`
-			insert into ${orderCaptures} (order_id, capture_id, created_at)
-			select ${keepId}, capture_id, created_at from ${orderCaptures}
+			insert into ${orderCaptures} (order_id, capture_id, created_at,supported_by_parser)
+			select ${keepId}, capture_id, created_at,supported_by_parser from ${orderCaptures}
 			where order_id = ${dropId}
-			on conflict do nothing`);
+			on conflict (order_id,capture_id) do update set supported_by_parser=order_captures.supported_by_parser or excluded.supported_by_parser`);
 
 		// Documents: primary links and extra links.
 		const movedDocs = await tx
@@ -409,29 +438,26 @@ export async function mergeOrdersForOwner(
 					.set({ itemsText: itemsSearchText(moved) })
 					.where(eq(orders.id, keepId));
 		} else {
-			// Dropped items are discarded, but assets/refunds pointing at them
-			// would lose their line link; keep the link meaningful by title match.
-			const keepRows = await tx
-				.select({ id: orderItems.id, title: orderItems.title })
+			// A title match alone cannot prove that an override or a linked refund
+			// belongs to a particular surviving line. Keep that order instead.
+			const [linked] = await tx
+				.select({ id: orderItems.id })
 				.from(orderItems)
-				.where(eq(orderItems.orderId, keepId));
-			const dropRows = await tx
-				.select({ id: orderItems.id, title: orderItems.title })
-				.from(orderItems)
-				.where(eq(orderItems.orderId, dropId));
-			for (const d of dropRows) {
-				const target = keepRows.find(
-					(k) => k.title.trim().toLowerCase() === d.title.trim().toLowerCase(),
+				.where(
+					and(
+						eq(orderItems.orderId, dropId),
+						or(
+							isNotNull(orderItems.entityId),
+							isNotNull(orderItems.categoryId),
+							sql`exists(select 1 from ${refunds} r where r.owner_id=${ownerId} and r.order_item_id="order_items"."id") or exists(select 1 from ${assets} a where a.owner_id=${ownerId} and a.order_item_id="order_items"."id")`,
+						),
+					),
+				)
+				.limit(1);
+			if (linked)
+				throw new Error(
+					"Keep the order with linked or manually assigned items.",
 				);
-				await tx
-					.update(assets)
-					.set({ orderItemId: target?.id ?? null })
-					.where(eq(assets.orderItemId, d.id));
-				await tx
-					.update(refunds)
-					.set({ orderItemId: target?.id ?? null })
-					.where(eq(refunds.orderItemId, d.id));
-			}
 		}
 
 		// Shipments (unique per order + tracking number).
@@ -504,7 +530,25 @@ export async function mergeOrdersForOwner(
 		await audit(tx, actor, "order.merged", keepId, metadata);
 		await audit(tx, actor, "order.merged_away", dropId, metadata);
 
-		await tx.delete(orders).where(eq(orders.id, dropId));
+		await tx
+			.update(orderAliases)
+			.set({ orderId: keepId })
+			.where(
+				and(
+					eq(orderAliases.ownerId, ownerId),
+					eq(orderAliases.orderId, dropId),
+				),
+			);
+		await tx.insert(orderAliases).values({
+			ownerId,
+			orderId: keepId,
+			formerId: dropId,
+			source: drop.source,
+			externalOrderId: drop.externalOrderId,
+		});
+		await tx
+			.delete(orders)
+			.where(and(eq(orders.ownerId, ownerId), eq(orders.id, dropId)));
 		await recomputeAllocations(tx, keepId);
 		return { keepId, ...metadata };
 	});

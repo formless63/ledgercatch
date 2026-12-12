@@ -85,6 +85,21 @@ export function TaxHints({
 								</span>
 							)}
 						</div>
+						{allocation.categoryBreakdown.length > 1 && (
+							<div className="text-xs text-muted-foreground">
+								{allocation.categoryBreakdown.map((part) => (
+									<div key={part.categoryId ?? "none"}>
+										{part.name}{" "}
+										<Money
+											minor={part.amountMinor}
+											currency={allocation.currency}
+										/>
+									</div>
+								))}
+								Review mixed categories manually. One treatment applies to this
+								entire allocation.
+							</div>
+						)}
 						{allocation.accepted ? (
 							<div className="flex flex-wrap items-center gap-2 rounded-sm border border-emerald-500/30 bg-emerald-500/8 px-2 py-1 text-xs">
 								<IconCheck className="size-3.5 text-emerald-500" />

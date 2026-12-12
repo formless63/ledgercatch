@@ -6,11 +6,14 @@ import { transactionMatches } from "#/features/money/schema";
 import { listParsers } from "#/features/parsing/registry";
 import { publishLedgerEvent } from "./events.server";
 import { audit, type Tx } from "./orders.server";
+import { orderPayments } from "./payments-schema";
 import {
 	allocations,
 	captures,
+	claimLines,
 	documents,
 	exports,
+	orderAliases,
 	orderCaptures,
 	orderItems,
 	orders,
@@ -160,7 +163,10 @@ export async function deleteUnsupportedOrderForOwner(
 					eq(orders.ownerId, ownerId),
 					eq(orders.id, orderId),
 					sql`(
-				exists (select 1 from ${assets} a where a.owner_id = ${ownerId} and (
+				exists(select 1 from ${orderPayments} p where p.owner_id=${ownerId} and p.order_id="orders"."id")
+ or exists(select 1 from ${orderAliases} a where a.owner_id=${ownerId} and a.order_id="orders"."id")
+ or exists(select 1 from ${claimLines} c where c.owner_id=${ownerId} and c.order_id="orders"."id")
+ or exists (select 1 from ${assets} a where a.owner_id = ${ownerId} and (
 					a.order_id = "orders"."id"
 					or exists (select 1 from ${orderItems} i where i.id = a.order_item_id and i.order_id = "orders"."id")
 				))
@@ -173,7 +179,7 @@ export async function deleteUnsupportedOrderForOwner(
 			);
 		if (history)
 			throw new Error(
-				"This order has documents, assets, refunds or statement matches. Merge it into the real order instead.",
+				"This order has documents, assets, refunds or statement matches, payment or merge history. Merge it into the real order instead.",
 			);
 		await audit(tx, { type: "user", id: ownerId }, "order.deleted", orderId, {
 			reason: "no_current_capture_support",

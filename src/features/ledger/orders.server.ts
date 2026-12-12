@@ -1,4 +1,4 @@
-import { and, asc, eq, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { db } from "#/db";
 import type { ParsedOrder } from "#/features/parsing/types";
 import {
@@ -6,11 +6,13 @@ import {
 	createAuditActor,
 	createAuditSubject,
 } from "#/integrations/audit-log/audit.server";
+import { assets, refunds } from "../lifecycle/schema";
 import { computeAllocations } from "./allocation";
+import { orderIdentityForOwner } from "./identity.server";
 import { buildOrderPatch, itemsSearchText, shouldReplaceItems } from "./merge";
 import {
 	allocations,
-	claims,
+	claimLines,
 	exports,
 	orderCaptures,
 	orderItems,
@@ -37,7 +39,7 @@ export async function audit(
 		action,
 		subject: createAuditSubject("order", orderId),
 		outcome: "success",
-		metadata: metadata ?? null,
+		metadata: metadata ?? {},
 	});
 }
 
@@ -129,24 +131,152 @@ export async function upsertParsedOrder(
 	source: string,
 	parsed: ParsedOrder,
 	captureId: string,
-): Promise<{ orderId: string; created: boolean; itemsReplaced: boolean }> {
-	const [existing] = await tx
-		.select({
-			id: orders.id,
-			status: orders.status,
-			currency: orders.currency,
-			paymentMethodId: orders.paymentMethodId,
-		})
-		.from(orders)
-		.where(
-			and(
-				eq(orders.ownerId, ownerId),
-				eq(orders.source, source),
-				eq(orders.externalOrderId, parsed.externalOrderId),
-			),
+): Promise<{
+	orderId: string;
+	created: boolean;
+	itemsReplaced: boolean;
+	reviewReason?: string;
+}> {
+	const lookup = () =>
+		tx
+			.select()
+			.from(orders)
+			.where(orderIdentityForOwner(ownerId, source, parsed.externalOrderId))
+			.for("update");
+	// A concurrent merge may commit while the first statement waits on the losing row.
+	const existing = (await lookup())[0] ?? (await lookup())[0];
+	const currentItems = existing
+		? await tx
+				.select()
+				.from(orderItems)
+				.where(eq(orderItems.orderId, existing.id))
+				.orderBy(asc(orderItems.position))
+				.for("update")
+		: [];
+	const itemsReplaced = shouldReplaceItems(parsed, currentItems.length);
+	const unmatched = new Set(currentItems);
+	const incoming =
+		itemsReplaced && parsed.items
+			? parsed.items.map((item, position) => ({
+					position,
+					externalItemId: item.externalItemId ?? null,
+					title: item.title.slice(0, 1000),
+					sku: item.sku ?? null,
+					variant: item.variant ?? null,
+					quantity: item.quantity > 0 ? item.quantity : 1,
+					unitPriceMinor: item.unitPriceMinor ?? null,
+					totalMinor:
+						item.totalMinor ??
+						(item.unitPriceMinor != null
+							? Math.round(item.unitPriceMinor * (item.quantity || 1))
+							: null),
+					imageUrl: item.imageUrl ?? null,
+					itemUrl: item.itemUrl ?? null,
+				}))
+			: [];
+	const matches = incoming.map((item) => {
+		const candidates = [...unmatched].filter((old) =>
+			item.externalItemId && old.externalItemId
+				? item.externalItemId === old.externalItemId
+				: item.title === old.title &&
+					item.sku === old.sku &&
+					item.variant === old.variant,
+		);
+		const prior =
+			candidates.find(
+				(old) =>
+					old.totalMinor === item.totalMinor &&
+					old.quantity === item.quantity &&
+					old.variant === item.variant &&
+					old.sku === item.sku &&
+					old.title === item.title,
+			) ?? (candidates.length === 1 ? candidates[0] : undefined);
+		if (prior) unmatched.delete(prior);
+		return { prior, item };
+	});
+	if (existing) {
+		const hold = async (reviewReason: string) => {
+			await tx
+				.insert(orderCaptures)
+				.values({ orderId: existing.id, captureId, supportedByParser: true })
+				.onConflictDoUpdate({
+					target: [orderCaptures.orderId, orderCaptures.captureId],
+					set: { supportedByParser: true },
+				});
+			await audit(
+				tx,
+				{ type: "system", id: "ingest" },
+				"order.replay_held",
+				existing.id,
+				{ captureId, reviewReason },
+			);
+			return {
+				orderId: existing.id,
+				created: false,
+				itemsReplaced: false,
+				reviewReason,
+			};
+		};
+		if (
+			existing.currency &&
+			parsed.currency &&
+			parsed.currency.toUpperCase() !== existing.currency
 		)
-		.for("update");
-
+			return hold("Conflicting source currency");
+		if (
+			existing.source !== source ||
+			existing.externalOrderId !== parsed.externalOrderId
+		)
+			return hold("Capture refers to a merged identity");
+		const [protectedRow] = await tx
+			.select({ id: allocations.id })
+			.from(allocations)
+			.where(
+				and(
+					eq(allocations.orderId, existing.id),
+					sql`(${allocations.claimId} is not null or ${allocations.reimbursementStatus} in ('submitted','reimbursed'))`,
+				),
+			)
+			.for("update");
+		if (protectedRow) return hold("Order has submitted or paid allocations");
+		if (
+			existing.totalMinor != null &&
+			parsed.totalMinor != null &&
+			existing.totalMinor !== parsed.totalMinor &&
+			(existing.reviewState !== "inbox" ||
+				existing.entityId ||
+				currentItems.some((i) => i.entityId || i.categoryId))
+		)
+			return hold("Reviewed order total changed");
+		if (
+			itemsReplaced &&
+			matches.some(
+				({ prior, item }) =>
+					prior?.totalMinor != null &&
+					item.totalMinor != null &&
+					item.totalMinor !== prior.totalMinor &&
+					(prior.entityId || prior.categoryId),
+			)
+		)
+			return hold("Assigned item amount changed");
+		if (itemsReplaced && unmatched.size) {
+			if ([...unmatched].some((row) => row.entityId || row.categoryId))
+				return hold("Cannot identify a manually assigned item");
+			const lost = [...unmatched].map((row) => row.id);
+			const [linked] = await tx
+				.select({ id: orderItems.id })
+				.from(orderItems)
+				.where(
+					and(
+						eq(orderItems.orderId, existing.id),
+						inArray(orderItems.id, lost),
+						sql`(exists(select 1 from ${refunds} r where r.owner_id=${ownerId} and r.order_item_id="order_items"."id") or exists(select 1 from ${assets} a where a.owner_id=${ownerId} and a.order_item_id="order_items"."id"))`,
+					),
+				)
+				.limit(1);
+			if (linked) return hold("Cannot identify a linked item");
+		}
+	}
 	const patch = buildOrderPatch(existing ?? null, parsed);
 	const paymentMethodId =
 		parsed.paymentLast4 && !existing?.paymentMethodId
@@ -187,48 +317,36 @@ export async function upsertParsedOrder(
 		created = true;
 	}
 
-	const currentItems = await tx
-		.select()
-		.from(orderItems)
-		.where(eq(orderItems.orderId, orderId))
-		.orderBy(asc(orderItems.position));
-	const itemsReplaced = Boolean(
-		parsed.items && shouldReplaceItems(parsed, currentItems.length),
-	);
 	if (parsed.items && itemsReplaced) {
-		const key = (item: {
-			externalItemId?: string | null;
-			title: string;
-			sku?: string | null;
-		}) => item.externalItemId || `${item.sku ?? ""}|${item.title.slice(0, 80)}`;
-		const overrides = new Map(
-			currentItems.map((item) => [
-				key(item),
-				{ entityId: item.entityId, categoryId: item.categoryId },
-			]),
-		);
-		await tx.delete(orderItems).where(eq(orderItems.orderId, orderId));
-		await tx.insert(orderItems).values(
-			parsed.items.map((item, position) => ({
-				orderId,
-				position,
-				externalItemId: item.externalItemId ?? null,
-				title: item.title.slice(0, 1000),
-				sku: item.sku ?? null,
-				variant: item.variant ?? null,
-				quantity: item.quantity > 0 ? item.quantity : 1,
-				unitPriceMinor: item.unitPriceMinor ?? null,
-				totalMinor:
-					item.totalMinor ??
-					(item.unitPriceMinor != null
-						? Math.round(item.unitPriceMinor * (item.quantity || 1))
-						: null),
-				imageUrl: item.imageUrl ?? null,
-				itemUrl: item.itemUrl ?? null,
-				entityId: overrides.get(key(item))?.entityId ?? null,
-				categoryId: overrides.get(key(item))?.categoryId ?? null,
-			})),
-		);
+		if (unmatched.size)
+			await tx.delete(orderItems).where(
+				and(
+					eq(orderItems.orderId, orderId),
+					inArray(
+						orderItems.id,
+						[...unmatched].map((row) => row.id),
+					),
+				),
+			);
+		for (const { prior, item } of matches) {
+			if (prior)
+				await tx
+					.update(orderItems)
+					.set({
+						...item,
+						externalItemId: item.externalItemId ?? prior.externalItemId,
+						unitPriceMinor: item.unitPriceMinor ?? prior.unitPriceMinor,
+						totalMinor: item.totalMinor ?? prior.totalMinor,
+						imageUrl: item.imageUrl ?? prior.imageUrl,
+						itemUrl: item.itemUrl ?? prior.itemUrl,
+						sku: item.sku ?? prior.sku,
+						variant: item.variant ?? prior.variant,
+					})
+					.where(
+						and(eq(orderItems.id, prior.id), eq(orderItems.orderId, orderId)),
+					);
+			else await tx.insert(orderItems).values({ orderId, ...item });
+		}
 		await tx
 			.update(orders)
 			.set({ itemsText: itemsSearchText(parsed.items) })
@@ -269,6 +387,7 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 	const [order] = await tx
 		.select({
 			currency: orders.currency,
+			ownerId: orders.ownerId,
 			entityId: orders.entityId,
 			totalMinor: orders.totalMinor,
 			subtotalMinor: orders.subtotalMinor,
@@ -280,7 +399,8 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 			paymentMethodId: orders.paymentMethodId,
 		})
 		.from(orders)
-		.where(eq(orders.id, orderId));
+		.where(eq(orders.id, orderId))
+		.for("update");
 	if (!order) return;
 	const items = await tx
 		.select({
@@ -299,19 +419,57 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 		payingEntityId = method?.payingEntityId ?? null;
 	}
 	const existing = await tx
-		.select({
-			entityId: allocations.entityId,
-			reimbursementStatus: allocations.reimbursementStatus,
-		})
+		.select()
 		.from(allocations)
-		.where(eq(allocations.orderId, orderId));
-
+		.where(eq(allocations.orderId, orderId))
+		.orderBy(allocations.id)
+		.for("update");
 	const computed = computeAllocations({
 		order,
 		items,
 		payingEntityId,
 		existing,
 	});
+	for (const prev of existing) {
+		if (
+			!prev.claimId &&
+			!["submitted", "reimbursed"].includes(prev.reimbursementStatus)
+		)
+			continue;
+		const next = computed.find((row) => row.entityId === prev.entityId);
+		const [snapshot] = prev.claimId
+			? await tx
+					.select()
+					.from(claimLines)
+					.where(
+						and(
+							eq(claimLines.ownerId, order.ownerId),
+							eq(claimLines.claimId, prev.claimId),
+							eq(claimLines.allocationId, prev.id),
+						),
+					)
+			: [];
+		if (
+			!next ||
+			next.amountMinor !== prev.amountMinor ||
+			next.currency !== prev.currency ||
+			next.reimbursable !== prev.reimbursable ||
+			next.categoryId !== prev.categoryId ||
+			(prev.categoryBreakdown &&
+				JSON.stringify(
+					prev.categoryBreakdown.map((c) => [c.categoryId, c.amountMinor]),
+				) !==
+					JSON.stringify(
+						next.categoryBreakdown.map((c) => [c.categoryId, c.amountMinor]),
+					)) ||
+			(snapshot &&
+				(snapshot.paymentMethodId !== order.paymentMethodId ||
+					snapshot.payerEntityId !== payingEntityId))
+		)
+			throw new Error(
+				"Resolve the submitted or paid reimbursement before changing this allocation.",
+			);
+	}
 	const keep = computed.map((row) => row.entityId);
 	if (keep.length === 0) {
 		await tx.delete(allocations).where(eq(allocations.orderId, orderId));
@@ -325,19 +483,7 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 				notInArray(allocations.entityId, keep),
 			),
 		);
-	const previousAmounts = new Map(
-		(
-			await tx
-				.select({
-					id: allocations.id,
-					entityId: allocations.entityId,
-					amountMinor: allocations.amountMinor,
-					claimId: allocations.claimId,
-				})
-				.from(allocations)
-				.where(eq(allocations.orderId, orderId))
-		).map((row) => [row.entityId, row]),
-	);
+	const previousAmounts = new Map(existing.map((row) => [row.entityId, row]));
 	for (const row of computed) {
 		const previous = previousAmounts.get(row.entityId);
 		if (previous && previous.amountMinor !== row.amountMinor) {
@@ -351,15 +497,6 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 						eq(exports.status, "sent"),
 					),
 				);
-			if (previous.claimId) {
-				await tx
-					.update(claims)
-					.set({
-						amountChangedAt: new Date(),
-						totalMinor: sql`${claims.totalMinor} + ${row.amountMinor - previous.amountMinor}`,
-					})
-					.where(eq(claims.id, previous.claimId));
-			}
 		}
 		await tx
 			.insert(allocations)
@@ -368,6 +505,7 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 				target: [allocations.orderId, allocations.entityId],
 				set: {
 					categoryId: row.categoryId,
+					categoryBreakdown: row.categoryBreakdown,
 					amountMinor: row.amountMinor,
 					currency: row.currency,
 					reimbursable: row.reimbursable,

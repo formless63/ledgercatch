@@ -1,3 +1,4 @@
+import { exactMinor } from "./amount";
 import type { RuleActions, RuleCondition } from "./schema";
 
 export type RuleSubject = {
@@ -62,8 +63,10 @@ export function conditionMatches(
 	const { field, op, value } = condition;
 	if (field === "total") {
 		if (subject.totalMinor == null) return false;
-		const threshold = Math.round(Number.parseFloat(value) * 100);
-		if (!Number.isFinite(threshold)) return false;
+		const threshold = subject.currency
+			? exactMinor(value.trim(), subject.currency)
+			: null;
+		if (threshold === null) return false;
 		if (op === "gt") return subject.totalMinor > threshold;
 		if (op === "lt") return subject.totalMinor < threshold;
 		if (op === "equals") return subject.totalMinor === threshold;

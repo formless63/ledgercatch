@@ -403,6 +403,60 @@ export const claims = pgTable(
 	(t) => [index("claims_owner_idx").on(t.ownerId, t.status)],
 );
 
+export const orderAliases = pgTable(
+	"order_aliases",
+	{
+		ownerId: owner(),
+		source: text("source").notNull(),
+		externalOrderId: text("external_order_id").notNull(),
+		formerId: uuid("former_id").primaryKey(),
+		orderId: uuid("order_id")
+			.notNull()
+			.references(() => orders.id, { onDelete: "cascade" }),
+		createdAt: ts("created_at").defaultNow().notNull(),
+	},
+	(t) => [
+		uniqueIndex("order_alias_identity").on(
+			t.ownerId,
+			t.source,
+			t.externalOrderId,
+		),
+		index("order_alias_target").on(t.orderId),
+	],
+);
+
+export type CategoryAmount = { categoryId: string | null; amountMinor: number };
+
+/** Immutable accepted values. Source IDs survive voiding and later reclassification. */
+export const claimLines = pgTable(
+	"claim_lines",
+	{
+		ownerId: owner(),
+		claimId: uuid("claim_id")
+			.notNull()
+			.references(() => claims.id, { onDelete: "cascade" }),
+		allocationId: uuid("allocation_id").notNull(),
+		orderId: uuid("order_id").notNull(),
+		entityId: uuid("entity_id").notNull(),
+		paymentMethodId: uuid("payment_method_id").notNull(),
+		payerEntityId: uuid("payer_entity_id").notNull(),
+		paymentLabel: text("payment_label"),
+		paymentLast4: text("payment_last4"),
+		externalOrderId: text("external_order_id").notNull(),
+		merchantName: text("merchant_name"),
+		source: text("source").notNull(),
+		orderDate: date("order_date", { mode: "string" }),
+		amountMinor: money("amount_minor").notNull(),
+		grossMinor: money("gross_minor").notNull(),
+		currency: text("currency").notNull(),
+		categoryBreakdown: jsonb("category_breakdown").$type<CategoryAmount[]>(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.claimId, t.allocationId] }),
+		index("claim_lines_order").on(t.ownerId, t.orderId),
+	],
+);
+
 export const allocations = pgTable(
 	"allocations",
 	{
@@ -418,6 +472,7 @@ export const allocations = pgTable(
 		}),
 		amountMinor: money("amount_minor").notNull(),
 		currency: text("currency").notNull(),
+		categoryBreakdown: jsonb("category_breakdown").$type<CategoryAmount[]>(),
 		reimbursable: boolean("reimbursable").notNull().default(false),
 		reimbursementStatus: text("reimbursement_status", {
 			enum: REIMBURSEMENT_STATUSES,

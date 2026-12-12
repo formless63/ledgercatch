@@ -19,14 +19,14 @@ import {
 } from "drizzle-orm";
 import { db } from "#/db";
 import { createManualOrderForOwner } from "#/features/ledger/ledger.server";
-import { recomputeAllocations } from "#/features/ledger/orders.server";
+
 import {
 	entities,
 	orderItems,
 	orders,
 	paymentMethods,
 } from "#/features/ledger/schema";
-import { minorDigits } from "#/features/parsing/money";
+
 import { addDays, convertMinorWithRate, minorToDecimal } from "./fx";
 import { ensureFxRates, loadRateTable } from "./fx.server";
 import {
@@ -498,47 +498,42 @@ export async function createOrderFromTransactionForOwner(
 		categoryId?: string | null;
 	},
 ) {
-	const [txn] = await db
-		.select()
-		.from(statementTransactions)
-		.where(
-			and(
-				eq(statementTransactions.id, input.transactionId),
-				eq(statementTransactions.ownerId, ownerId),
-			),
+	return db.transaction(async (tx) => {
+		const [txn] = await tx
+			.select()
+			.from(statementTransactions)
+			.where(
+				and(
+					eq(statementTransactions.id, input.transactionId),
+					eq(statementTransactions.ownerId, ownerId),
+				),
+			)
+			.for("update");
+		if (!txn) throw new Error("NOT_FOUND");
+		if (txn.status !== "unmatched" && txn.status !== "suggested")
+			throw new Error("Transaction already resolved");
+		if (txn.amountMinor <= 0)
+			throw new Error(
+				"Only charges can become orders; mark credits as not a purchase or match them to a refund.",
+			);
+		const merchant = normalizeMerchant(txn.description);
+		const total = minorToDecimal(txn.amountMinor, txn.currency);
+		const created = await createManualOrderForOwner(
+			ownerId,
+			{
+				merchantName: (merchant.label || txn.description).slice(0, 200),
+				externalOrderId: `STMT-${txn.id.toUpperCase()}`,
+				orderDate: txn.postedDate,
+				currency: txn.currency.toUpperCase(),
+				total,
+				entityId: input.entityId ?? null,
+				categoryId: input.categoryId ?? null,
+				paymentMethodId: txn.paymentMethodId,
+				notes: `Created from statement transaction "${txn.description}" (${txn.postedDate}).`,
+				items: [{ title: txn.description.slice(0, 500), quantity: 1, total }],
+			},
+			tx,
 		);
-	if (!txn) throw new Error("NOT_FOUND");
-	if (txn.amountMinor <= 0)
-		throw new Error(
-			"Only charges can become orders; mark credits as not a purchase or match them to a refund.",
-		);
-	const merchant = normalizeMerchant(txn.description);
-	const total = minorToDecimal(txn.amountMinor, txn.currency);
-	const created = await createManualOrderForOwner(ownerId, {
-		merchantName: (merchant.label || txn.description).slice(0, 200),
-		externalOrderId: `STMT-${txn.id.slice(0, 8).toUpperCase()}`,
-		orderDate: txn.postedDate,
-		currency: txn.currency.toUpperCase(),
-		total,
-		entityId: input.entityId ?? null,
-		categoryId: input.categoryId ?? null,
-		paymentMethodId: txn.paymentMethodId,
-		notes: `Created from statement transaction "${txn.description}" (${txn.postedDate}).`,
-		items: [{ title: txn.description.slice(0, 500), quantity: 1, total }],
-	});
-	await db.transaction(async (tx) => {
-		// The manual-order helper assumes 2-decimal currencies.
-		if (minorDigits(txn.currency) !== 2) {
-			await tx
-				.update(orders)
-				.set({ totalMinor: txn.amountMinor })
-				.where(eq(orders.id, created.id));
-			await tx
-				.update(orderItems)
-				.set({ totalMinor: txn.amountMinor })
-				.where(eq(orderItems.orderId, created.id));
-			await recomputeAllocations(tx, created.id);
-		}
 		await tx
 			.delete(transactionMatches)
 			.where(
@@ -562,8 +557,8 @@ export async function createOrderFromTransactionForOwner(
 			.update(statementTransactions)
 			.set({ status: "matched", updatedAt: new Date() })
 			.where(eq(statementTransactions.id, txn.id));
+		return { orderId: created.id };
 	});
-	return { orderId: created.id };
 }
 
 /* ───────────────────────── page data ───────────────────────── */

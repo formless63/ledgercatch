@@ -316,7 +316,26 @@ export async function requestClaimDraftForOwner(
 		);
 	if (existing) return { operationId: existing.operationId, existing: true };
 	const { getClaimForOwner } = await import("#/features/ledger/ledger.server");
-	const { claim, lines } = await getClaimForOwner(ownerId, claimId);
+	const { claim, lines, snapshotAvailable } = await getClaimForOwner(
+		ownerId,
+		claimId,
+	);
+	if (
+		!snapshotAvailable ||
+		!lines.length ||
+		claim.amountChangedAt ||
+		lines.some(
+			(line) =>
+				line.currency !== claim.currency ||
+				!Number.isSafeInteger(line.amountMinor) ||
+				line.amountMinor <= 0,
+		) ||
+		!Number.isSafeInteger(claim.totalMinor) ||
+		lines.reduce((sum, line) => sum + line.amountMinor, 0) !== claim.totalMinor
+	)
+		throw new Error(
+			"Review the claim snapshot, amounts and currency before drafting.",
+		);
 	if (claim.status !== "submitted")
 		throw new Error("Only submitted claims can be invoiced");
 	const candidates = await db
@@ -383,6 +402,21 @@ export async function requestClaimDraftForOwner(
 	const target = chosen;
 	try {
 		const operation = await db.transaction(async (tx) => {
+			const [locked] = await tx
+				.select()
+				.from(claims)
+				.where(and(eq(claims.id, claim.id), eq(claims.ownerId, ownerId)))
+				.for("update");
+			if (
+				!locked ||
+				locked.status !== "submitted" ||
+				locked.amountChangedAt ||
+				locked.totalMinor !== claim.totalMinor ||
+				locked.currency !== claim.currency ||
+				locked.owingEntityId !== claim.owingEntityId ||
+				locked.payerEntityId !== claim.payerEntityId
+			)
+				throw new Error("Claim changed before draft");
 			const op = await applicationInvoiceNinja.requestDraftInvoiceInTransaction(
 				tx,
 				ctx,

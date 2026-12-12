@@ -31,7 +31,9 @@ import {
 import { auditEvents } from "#/integrations/audit-log/schema";
 import { auth } from "#/lib/auth";
 import { getApplicationStorage } from "#/lib/storage.server";
+import { exactMinor } from "./amount";
 import { requeueCapture } from "./captures.server";
+import { orderIdentityForOwner } from "./identity.server";
 import type {
 	bulkOrderUpdateInput,
 	captureListInput,
@@ -47,7 +49,7 @@ import type {
 	reimbursementStatusInput,
 	ruleInput,
 } from "./inputs";
-import { audit, recomputeAllocations } from "./orders.server";
+import { audit, recomputeAllocations, type Tx } from "./orders.server";
 import { afterClaims, emitClaimPaid, emitOrderEvent } from "./outbound.server";
 import { applyRulesToInbox, loadRuleSubject } from "./process.server";
 import { evaluateRules, ruleMatches } from "./rules";
@@ -55,6 +57,7 @@ import {
 	allocations,
 	captures,
 	categories,
+	claimLines,
 	claims,
 	connections,
 	documents,
@@ -75,9 +78,6 @@ export async function requireUser() {
 	if (!session?.user) throw new Error("UNAUTHORIZED");
 	return session.user;
 }
-
-const toMinor = (decimal: string | undefined) =>
-	decimal === undefined ? null : Math.round(Number.parseFloat(decimal) * 100);
 
 async function ownedOrder(ownerId: string, orderId: string) {
 	const [row] = await db
@@ -159,12 +159,8 @@ export async function getBootstrap() {
 				),
 			db
 				.select({
+					id: allocations.id,
 					currency: allocations.currency,
-					total:
-						sql<number>`coalesce(sum(${allocations.amountMinor}), 0)::bigint`.mapWith(
-							Number,
-						),
-					n: count(),
 				})
 				.from(allocations)
 				.innerJoin(orders, eq(orders.id, allocations.orderId))
@@ -172,9 +168,11 @@ export async function getBootstrap() {
 					and(
 						eq(orders.ownerId, user.id),
 						eq(allocations.reimbursementStatus, "pending"),
+						isNull(allocations.claimId),
+						eq(allocations.reimbursable, true),
+						sql`${orders.reviewState} <> 'ignored'`,
 					),
-				)
-				.groupBy(allocations.currency),
+				),
 			db
 				.select({ n: count() })
 				.from(captures)
@@ -185,6 +183,26 @@ export async function getBootstrap() {
 					),
 				),
 		]);
+	const pendingDecisions = await claimableAllocationsForOwner(
+		user.id,
+		pending.map((row) => row.id),
+	);
+	const pendingByCurrency = new Map<
+		string,
+		{ currency: string; total: number; n: number }
+	>();
+	for (const row of pending) {
+		const decision = pendingDecisions.get(row.id);
+		if (!decision?.claimable) continue;
+		const bucket = pendingByCurrency.get(row.currency) ?? {
+			currency: row.currency,
+			total: 0,
+			n: 0,
+		};
+		bucket.total += decision.claimMinor;
+		bucket.n++;
+		pendingByCurrency.set(row.currency, bucket);
+	}
 	const [lastCapture] = await db
 		.select({
 			receivedAt: captures.receivedAt,
@@ -207,7 +225,7 @@ export async function getBootstrap() {
 		counts: {
 			inbox: inbox[0]?.n ?? 0,
 			capturesNeedingAttention: failed[0]?.n ?? 0,
-			pendingReimbursement: pending,
+			pendingReimbursement: [...pendingByCurrency.values()],
 		},
 		lastCapture: lastCapture
 			? {
@@ -343,6 +361,8 @@ export async function listOrdersForOwner(
 					id: allocations.id,
 					orderId: allocations.orderId,
 					entityId: allocations.entityId,
+					categoryBreakdown: allocations.categoryBreakdown,
+					categoryId: allocations.categoryId,
 					amountMinor: allocations.amountMinor,
 					currency: allocations.currency,
 					reimbursable: allocations.reimbursable,
@@ -533,15 +553,14 @@ export async function updateOrderForOwner(
 		if (value !== undefined) (set as Record<string, unknown>)[key] = value;
 	if (changes.reviewState === "filed") set.filedAt = new Date();
 	await db.transaction(async (tx) => {
-		await tx.update(orders).set(set).where(eq(orders.id, id));
+		await tx
+			.update(orders)
+			.set(set)
+			.where(and(eq(orders.id, id), eq(orders.ownerId, ownerId)));
 		await recomputeAllocations(tx, id);
-		await audit(
-			tx,
-			{ type: "user", id: user.id },
-			"order.updated",
-			id,
-			changes,
-		);
+		await audit(tx, { type: "user", id: user.id }, "order.updated", id, {
+			fields: Object.keys(changes),
+		});
 	});
 	if (changes.reviewState === "filed")
 		void emitOrderEvent(user.id, id, "order.filed");
@@ -576,15 +595,14 @@ export async function bulkUpdateOrdersForOwner(
 	if (changes.reviewState === "filed") set.filedAt = new Date();
 	await db.transaction(async (tx) => {
 		for (const { id } of owned) {
-			await tx.update(orders).set(set).where(eq(orders.id, id));
+			await tx
+				.update(orders)
+				.set(set)
+				.where(and(eq(orders.id, id), eq(orders.ownerId, ownerId)));
 			await recomputeAllocations(tx, id);
-			await audit(
-				tx,
-				{ type: "user", id: user.id },
-				"order.updated",
-				id,
-				changes,
-			);
+			await audit(tx, { type: "user", id: user.id }, "order.updated", id, {
+				fields: Object.keys(changes),
+			});
 		}
 	});
 	for (const { id } of owned) {
@@ -646,16 +664,28 @@ export async function createManualOrder(
 export async function createManualOrderForOwner(
 	ownerId: string,
 	input: z.output<typeof manualOrderInput>,
+	transaction?: Tx,
 ) {
+	const toMinor = (value?: string) => {
+		if (value === undefined) return null;
+		const result = exactMinor(value, input.currency);
+		if (result === null) throw new Error("Invalid amount for currency");
+		return result;
+	};
 	const user = { id: ownerId };
 	await assertOwnedEntity(user.id, input.entityId);
 	await assertOwnedRefs(
 		user.id,
 		input as { categoryId?: string | null; paymentMethodId?: string | null },
 	);
-	const externalOrderId =
-		input.externalOrderId || `MAN-${Date.now().toString(36).toUpperCase()}`;
-	const orderId = await db.transaction(async (tx) => {
+	const externalOrderId = input.externalOrderId || `MAN-${crypto.randomUUID()}`;
+	const insert = async (tx: Tx) => {
+		const [duplicate] = await tx
+			.select({ id: orders.id })
+			.from(orders)
+			.where(orderIdentityForOwner(ownerId, "generic", externalOrderId))
+			.for("update");
+		if (duplicate) throw new Error("An order already uses this reference.");
 		const [row] = await tx
 			.insert(orders)
 			.values({
@@ -695,7 +725,10 @@ export async function createManualOrderForOwner(
 			row.id,
 		);
 		return row.id;
-	});
+	};
+	const orderId = transaction
+		? await insert(transaction)
+		: await db.transaction(insert);
 	return { id: orderId };
 }
 
@@ -733,7 +766,20 @@ export async function setReimbursementStatusForOwner(
 						: { reimbursable: true }),
 					updatedAt: new Date(),
 				})
-				.where(eq(allocations.id, row.id));
+				.where(
+					and(
+						eq(allocations.id, row.id),
+						isNull(allocations.claimId),
+						sql`${allocations.reimbursementStatus} not in ('submitted','reimbursed')`,
+					),
+				)
+				.returning({ id: allocations.id })
+				.then((rows) => {
+					if (!rows.length)
+						throw new Error(
+							"Resolve the submitted or paid reimbursement first",
+						);
+				});
 			await audit(
 				tx,
 				{ type: "user", id: user.id },
@@ -760,7 +806,10 @@ export async function getReimbursementsForOwner(ownerId: string) {
 			id: allocations.id,
 			orderId: allocations.orderId,
 			entityId: allocations.entityId,
-			amountMinor: allocations.amountMinor,
+			amountMinor:
+				sql<number>`coalesce(${claimLines.amountMinor},${allocations.amountMinor})`.mapWith(
+					Number,
+				),
 			currency: allocations.currency,
 			reimbursementStatus: allocations.reimbursementStatus,
 			claimId: allocations.claimId,
@@ -777,11 +826,20 @@ export async function getReimbursementsForOwner(ownerId: string) {
 		})
 		.from(allocations)
 		.innerJoin(orders, eq(orders.id, allocations.orderId))
+		.leftJoin(
+			claimLines,
+			and(
+				eq(claimLines.ownerId, ownerId),
+				eq(claimLines.claimId, allocations.claimId),
+				eq(claimLines.allocationId, allocations.id),
+			),
+		)
 		.leftJoin(paymentMethods, eq(paymentMethods.id, orders.paymentMethodId))
 		.where(
 			and(
 				eq(orders.ownerId, user.id),
 				eq(allocations.reimbursable, true),
+				sql`${orders.reviewState} <> 'ignored'`,
 				inArray(allocations.reimbursementStatus, [
 					"pending",
 					"submitted",
@@ -790,14 +848,23 @@ export async function getReimbursementsForOwner(ownerId: string) {
 			),
 		)
 		.orderBy(asc(orders.orderDate));
+	const decisions = await claimableAllocationsForOwner(
+		ownerId,
+		open.filter((row) => !row.claimId).map((row) => row.id),
+	);
 	const claimRows = await db
 		.select()
 		.from(claims)
 		.where(eq(claims.ownerId, user.id))
-		.orderBy(desc(claims.createdAt))
-		.limit(100);
+		.orderBy(desc(claims.createdAt));
 	return {
-		open,
+		open: open.flatMap((row) => {
+			if (row.claimId) return [row];
+			const decision = decisions.get(row.id);
+			return decision?.claimable
+				? [{ ...row, amountMinor: decision.claimMinor }]
+				: [];
+		}),
 		claims: claimRows.map((claim) => ({
 			...claim,
 			createdAt: claim.createdAt.toISOString(),
@@ -816,56 +883,97 @@ export async function createClaimForOwner(
 	input: z.output<typeof createClaimInput>,
 ) {
 	const user = { id: ownerId };
-	const candidateRows = await db
-		.select({
-			id: allocations.id,
-			orderId: allocations.orderId,
-			entityId: allocations.entityId,
-			amountMinor: allocations.amountMinor,
-			currency: allocations.currency,
-			payingEntityId: paymentMethods.payingEntityId,
-		})
-		.from(allocations)
-		.innerJoin(orders, eq(orders.id, allocations.orderId))
-		.leftJoin(paymentMethods, eq(paymentMethods.id, orders.paymentMethodId))
-		.where(
-			and(
-				eq(orders.ownerId, user.id),
-				inArray(allocations.id, input.allocationIds),
-				// Never claim the same allocation twice.
-				isNull(allocations.claimId),
-				eq(allocations.reimbursable, true),
-				inArray(allocations.reimbursementStatus, ["pending", "rejected"]),
-			),
+	const created = await db.transaction(async (tx) => {
+		// Serialize against refund, reclassification and merge mutations first.
+		await tx
+			.select({ id: orders.id })
+			.from(orders)
+			.where(
+				and(
+					eq(orders.ownerId, ownerId),
+					inArray(
+						orders.id,
+						tx
+							.select({ id: allocations.orderId })
+							.from(allocations)
+							.where(inArray(allocations.id, input.allocationIds)),
+					),
+				),
+			)
+			.orderBy(orders.id)
+			.for("update");
+		const candidateRows = await tx
+			.select({
+				id: allocations.id,
+				orderId: allocations.orderId,
+				entityId: allocations.entityId,
+				amountMinor: allocations.amountMinor,
+				currency: allocations.currency,
+				payingEntityId: paymentMethods.payingEntityId,
+				paymentMethodId: paymentMethods.id,
+				paymentLabel: paymentMethods.label,
+				paymentLast4: paymentMethods.last4,
+				categoryBreakdown: allocations.categoryBreakdown,
+				source: orders.source,
+				merchantName: orders.merchantName,
+				externalOrderId: orders.externalOrderId,
+				orderDate: orders.orderDate,
+				grossMinor: allocations.amountMinor,
+			})
+			.from(allocations)
+			.innerJoin(orders, eq(orders.id, allocations.orderId))
+			.leftJoin(paymentMethods, eq(paymentMethods.id, orders.paymentMethodId))
+			.where(
+				and(
+					eq(orders.ownerId, user.id),
+					sql`${orders.reviewState} <> 'ignored'`,
+					eq(paymentMethods.ownerId, ownerId),
+					inArray(allocations.id, input.allocationIds),
+					// Never claim the same allocation twice.
+					isNull(allocations.claimId),
+					eq(allocations.reimbursable, true),
+					inArray(allocations.reimbursementStatus, ["pending", "rejected"]),
+				),
+			)
+			.orderBy(allocations.id)
+			.for("update", { of: allocations });
+		if (candidateRows.length !== new Set(input.allocationIds).size)
+			throw new Error("Selection changed or no longer claimable");
+		// Refunds reduce what can be claimed; fully refunded/cancelled items drop out.
+		const decisions = await claimableAllocationsForOwner(
+			user.id,
+			candidateRows.map((row) => row.id),
+			tx,
 		);
-	// Refunds reduce what can be claimed; fully refunded/cancelled items drop out.
-	const decisions = await claimableAllocationsForOwner(
-		user.id,
-		candidateRows.map((row) => row.id),
-	);
-	const rows = candidateRows.flatMap((row) => {
-		const decision = decisions.get(row.id);
-		if (decision && !decision.claimable) return [];
-		return [{ ...row, amountMinor: decision?.claimMinor ?? row.amountMinor }];
-	});
-	if (rows.length === 0) throw new Error("Nothing to claim");
-	const groups = new Map<string, typeof rows>();
-	for (const row of rows) {
-		if (!row.payingEntityId)
-			throw new Error(
-				"Some orders have no paying entity. Map their payment method to an entity first.",
-			);
-		const key = `${row.payingEntityId}|${row.entityId}|${row.currency}`;
-		groups.set(key, [...(groups.get(key) ?? []), row]);
-	}
-	const created: string[] = [];
-	await db.transaction(async (tx) => {
+		const rows = candidateRows.flatMap((row) => {
+			const decision = decisions.get(row.id);
+			if (!decision?.claimable)
+				throw new Error(
+					"Selection contains an ineligible refund or cancellation",
+				);
+			return [{ ...row, amountMinor: decision.claimMinor }];
+		});
+		if (rows.length === 0) throw new Error("Nothing to claim");
+		const groups = new Map<string, typeof rows>();
+		for (const row of rows) {
+			if (!row.payingEntityId)
+				throw new Error(
+					"Some orders have no paying entity. Map their payment method to an entity first.",
+				);
+			const key = `${row.payingEntityId}|${row.entityId}|${row.currency}`;
+			groups.set(key, [...(groups.get(key) ?? []), row]);
+		}
+		const created: string[] = [];
+
 		for (const [key, group] of groups) {
 			const [payerEntityId, owingEntityId, currency] = key.split("|") as [
 				string,
 				string,
 				string,
 			];
+			const totalMinor = group.reduce((sum, row) => sum + row.amountMinor, 0);
+			if (!Number.isSafeInteger(totalMinor) || totalMinor <= 0)
+				throw new Error("Invalid claim amount");
 			const [claim] = await tx
 				.insert(claims)
 				.values({
@@ -875,7 +983,7 @@ export async function createClaimForOwner(
 					currency,
 					status: "submitted",
 					submittedAt: new Date(),
-					totalMinor: group.reduce((sum, row) => sum + row.amountMinor, 0),
+					totalMinor,
 					reference: input.reference ?? null,
 					notes: input.notes ?? null,
 				})
@@ -883,6 +991,17 @@ export async function createClaimForOwner(
 			if (!claim) throw new Error("Claim insert failed");
 			created.push(claim.id);
 			for (const row of group) {
+				const { id, payingEntityId, paymentMethodId, ...values } = row;
+				if (!paymentMethodId || payingEntityId !== payerEntityId)
+					throw new Error("Check funding method");
+				await tx.insert(claimLines).values({
+					...values,
+					allocationId: id,
+					ownerId,
+					claimId: claim.id,
+					paymentMethodId,
+					payerEntityId,
+				});
 				await tx
 					.update(allocations)
 					.set({
@@ -902,6 +1021,7 @@ export async function createClaimForOwner(
 				);
 			}
 		}
+		return created;
 	});
 	void afterClaims(user.id, created);
 	return { claimIds: created };
@@ -924,11 +1044,21 @@ export async function setClaimStatusForOwner(
 				: "submitted";
 	await db.transaction(async (tx) => {
 		const [claim] = await tx
-			.select({ id: claims.id, status: claims.status })
+			.select({
+				id: claims.id,
+				status: claims.status,
+				amountChangedAt: claims.amountChangedAt,
+			})
 			.from(claims)
 			.where(and(eq(claims.id, input.id), eq(claims.ownerId, user.id)))
 			.for("update");
 		if (!claim) throw new Error("NOT_FOUND");
+		if (claim.amountChangedAt && input.status === "paid")
+			throw new Error(
+				"Review the changed claim and void it before resubmitting.",
+			);
+		if (claim.status === "void")
+			throw new Error("Voided claims cannot be reopened");
 		const linked = await tx
 			.select({ id: allocations.id, orderId: allocations.orderId })
 			.from(allocations)
@@ -1014,21 +1144,52 @@ export async function getClaimForOwner(ownerId: string, claimId: string) {
 		.from(claims)
 		.where(and(eq(claims.id, claimId), eq(claims.ownerId, user.id)));
 	if (!claim) throw new Error("NOT_FOUND");
-	const lines = await db
-		.select({
-			allocationId: allocations.id,
-			orderId: orders.id,
-			externalOrderId: orders.externalOrderId,
-			merchantName: orders.merchantName,
-			source: orders.source,
-			orderDate: orders.orderDate,
-			amountMinor: allocations.amountMinor,
-			currency: allocations.currency,
-		})
-		.from(allocations)
-		.innerJoin(orders, eq(orders.id, allocations.orderId))
-		.where(eq(allocations.claimId, claim.id))
-		.orderBy(asc(orders.orderDate));
+	const snapshot = await db
+		.select()
+		.from(claimLines)
+		.where(
+			and(eq(claimLines.claimId, claim.id), eq(claimLines.ownerId, ownerId)),
+		)
+		.orderBy(asc(claimLines.orderDate), asc(claimLines.allocationId));
+	const lines = snapshot.length
+		? snapshot.map(
+				({
+					allocationId,
+					orderId,
+					externalOrderId,
+					merchantName,
+					source,
+					orderDate,
+					amountMinor,
+					currency,
+				}) => ({
+					allocationId,
+					orderId,
+					externalOrderId,
+					merchantName,
+					source,
+					orderDate,
+					amountMinor,
+					currency,
+				}),
+			)
+		: await db
+				.select({
+					allocationId: allocations.id,
+					orderId: orders.id,
+					externalOrderId: orders.externalOrderId,
+					merchantName: orders.merchantName,
+					source: orders.source,
+					orderDate: orders.orderDate,
+					amountMinor: allocations.amountMinor,
+					currency: allocations.currency,
+				})
+				.from(allocations)
+				.innerJoin(orders, eq(orders.id, allocations.orderId))
+				.where(
+					and(eq(allocations.claimId, claim.id), eq(orders.ownerId, ownerId)),
+				)
+				.orderBy(asc(orders.orderDate));
 	return {
 		claim: {
 			...claim,
@@ -1037,6 +1198,7 @@ export async function getClaimForOwner(ownerId: string, claimId: string) {
 			paidAt: claim.paidAt?.toISOString() ?? null,
 		},
 		lines,
+		snapshotAvailable: snapshot.length > 0,
 	};
 }
 
@@ -1166,7 +1328,11 @@ export async function savePaymentMethodForOwner(
 		const affected = await tx
 			.select({ id: orders.id })
 			.from(orders)
-			.where(eq(orders.paymentMethodId, methodId));
+			.where(
+				and(eq(orders.ownerId, ownerId), eq(orders.paymentMethodId, methodId)),
+			)
+			.orderBy(orders.id)
+			.for("update");
 		for (const order of affected) await recomputeAllocations(tx, order.id);
 		return methodId;
 	});

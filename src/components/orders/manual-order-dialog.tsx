@@ -21,7 +21,7 @@ type ItemDraft = {
 	total: string;
 };
 
-const DECIMAL = /^-?\d+(\.\d{1,2})?$/;
+import { exactMinor } from "#/features/ledger/amount";
 
 function today() {
 	const now = new Date();
@@ -111,8 +111,12 @@ export function ManualOrderDialog({
 			.filter(Boolean);
 		if (!form.merchantName.trim()) return setError("Merchant is required.");
 		if (!form.total.trim()) return setError("Total is required.");
-		if (amounts.some((value) => !DECIMAL.test(value)))
-			return setError("Amounts must be decimals like 12.34.");
+		if (
+			amounts.some((value) => exactMinor(value, form.currency.trim()) === null)
+		)
+			return setError(
+				"Check the amounts and decimal places for this currency.",
+			);
 		if (!/^[A-Za-z]{3}$/.test(form.currency.trim()))
 			return setError("Currency must be a 3-letter code.");
 		create.mutate();

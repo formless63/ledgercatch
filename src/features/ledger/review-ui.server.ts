@@ -17,6 +17,7 @@ import {
 import type { z } from "zod";
 import { db } from "#/db";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
+import { netAllocationsForOrders } from "../lifecycle/refunds.server";
 import { requeueCapture } from "./captures.server";
 import type { insightsInput } from "./inputs";
 import { requireUser } from "./ledger.server";
@@ -24,6 +25,7 @@ import {
 	allocations,
 	captures,
 	categories,
+	claimLines,
 	claims,
 	documents,
 	entities,
@@ -94,7 +96,7 @@ export async function getClaimReportForOwner(ownerId: string, claimId: string) {
 				inArray(entities.id, [claim.payerEntityId, claim.owingEntityId]),
 			),
 		);
-	const lines = await db
+	const live = await db
 		.select({
 			allocationId: allocations.id,
 			entityId: allocations.entityId,
@@ -120,7 +122,32 @@ export async function getClaimReportForOwner(ownerId: string, claimId: string) {
 		.leftJoin(paymentMethods, eq(paymentMethods.id, orders.paymentMethodId))
 		.where(and(eq(allocations.claimId, claim.id), eq(orders.ownerId, user.id)))
 		.orderBy(asc(orders.orderDate));
+	const snapshots = await db
+		.select()
+		.from(claimLines)
+		.where(
+			and(eq(claimLines.ownerId, ownerId), eq(claimLines.claimId, claim.id)),
+		)
+		.orderBy(claimLines.orderDate, claimLines.allocationId);
+	const lines = snapshots.length
+		? snapshots.map((snapshot) => {
+				const current = live.find(
+					(row) => row.allocationId === snapshot.allocationId,
+				);
+				return {
+					...snapshot,
+					primaryEntityId: current?.primaryEntityId ?? null,
+					categoryName: current?.categoryName ?? null,
+					categoryCode: current?.categoryCode ?? null,
+					orderTotalMinor: current?.orderTotalMinor ?? null,
+					orderTaxMinor: current?.orderTaxMinor ?? null,
+					reimbursementStatus:
+						current?.reimbursementStatus ?? ("none" as const),
+				};
+			})
+		: live;
 	const orderIds = [...new Set(lines.map((line) => line.orderId))];
+	const currentAmounts = await netAllocationsForOrders(orderIds);
 	const [items, docs] = orderIds.length
 		? await Promise.all([
 				db
@@ -158,10 +185,15 @@ export async function getClaimReportForOwner(ownerId: string, claimId: string) {
 			submittedAt: claim.submittedAt?.toISOString() ?? null,
 			paidAt: claim.paidAt?.toISOString() ?? null,
 		},
+		snapshotAvailable: snapshots.length > 0,
 		payer: entityRows.find((e) => e.id === claim.payerEntityId) ?? null,
 		owing: entityRows.find((e) => e.id === claim.owingEntityId) ?? null,
 		lines: lines.map((line) => ({
 			...line,
+			currentNetMinor:
+				currentAmounts
+					.get(line.orderId)
+					?.find((row) => row.id === line.allocationId)?.netMinor ?? null,
 			items: items
 				.filter(
 					(item) =>

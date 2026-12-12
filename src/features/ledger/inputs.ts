@@ -1,6 +1,8 @@
 /** Zod input schemas for ledger server functions (shared by client and server). */
+
 import { z } from "zod";
 import { STORE_IDS } from "#/shared/capture";
+import { exactMinor } from "./amount";
 
 const id = z.string().uuid();
 const nullableId = id.nullable();
@@ -64,31 +66,49 @@ export const orderItemUpdateInput = z.object({
 const decimal = z
 	.string()
 	.trim()
-	.regex(/^-?\d+(\.\d{1,2})?$/, "Use a decimal amount like 12.34");
+	.regex(/^-?\d+(\.\d{1,3})?$/, "Use a decimal amount like 12.34");
 
-export const manualOrderInput = z.object({
-	merchantName: z.string().trim().min(1).max(200),
-	externalOrderId: z.string().trim().max(120).optional(),
-	orderDate: z.string().date(),
-	currency: z.string().trim().length(3).toUpperCase(),
-	total: decimal,
-	tax: decimal.optional(),
-	shipping: decimal.optional(),
-	entityId: nullableId.optional(),
-	categoryId: nullableId.optional(),
-	paymentMethodId: nullableId.optional(),
-	notes: z.string().max(5000).optional(),
-	items: z
-		.array(
-			z.object({
-				title: z.string().trim().min(1).max(500),
-				quantity: z.number().positive().default(1),
-				total: decimal.optional(),
-			}),
-		)
-		.max(100)
-		.default([]),
-});
+export const manualOrderInput = z
+	.object({
+		merchantName: z.string().trim().min(1).max(200),
+		externalOrderId: z.string().trim().max(120).optional(),
+		orderDate: z.string().date(),
+		currency: z
+			.string()
+			.trim()
+			.regex(/^[A-Za-z]{3}$/)
+			.toUpperCase(),
+		total: decimal,
+		tax: decimal.optional(),
+		shipping: decimal.optional(),
+		entityId: nullableId.optional(),
+		categoryId: nullableId.optional(),
+		paymentMethodId: nullableId.optional(),
+		notes: z.string().max(5000).optional(),
+		items: z
+			.array(
+				z.object({
+					title: z.string().trim().min(1).max(500),
+					quantity: z.number().positive().default(1),
+					total: decimal.optional(),
+				}),
+			)
+			.max(100)
+			.default([]),
+	})
+	.refine(
+		(data) =>
+			[
+				data.total,
+				data.tax,
+				data.shipping,
+				...data.items.map((item) => item.total),
+			].every(
+				(value) =>
+					value === undefined || exactMinor(value, data.currency) !== null,
+			),
+		"Invalid amount or precision for this currency",
+	);
 
 export const reimbursementStatusInput = z.object({
 	allocationIds: z.array(id).min(1).max(500),
