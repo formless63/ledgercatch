@@ -36,6 +36,7 @@ import {
 } from "#/integrations/audit-log/audit.server";
 import { auth } from "#/lib/auth";
 import { minorToDecimal, toCsv } from "../backup/csv";
+import { distribute } from "../ledger/allocation";
 import {
 	eligibleDocumentForOrder,
 	evidenceCountForOrder,
@@ -51,9 +52,10 @@ import {
 	orders,
 	paymentMethods,
 } from "../ledger/schema";
+import { netAllocations } from "../lifecycle/refunds";
+import { refunds } from "../lifecycle/schema";
 import { entityShares } from "./schema";
 import {
-	allocationSlice,
 	evaluateAcceptance,
 	generateShareToken,
 	hashShareToken,
@@ -527,6 +529,7 @@ function sharedRowsQuery(
 	grant: Scope,
 	range: SharedRange,
 	reader: Reader = db,
+	orderId?: string,
 ) {
 	return reader
 		.select({
@@ -542,45 +545,244 @@ function sharedRowsQuery(
 			currency: allocations.currency,
 			reimbursable: allocations.reimbursable,
 			reimbursementStatus: allocations.reimbursementStatus,
-			categoryName: categories.name,
-			categoryCode: categories.code,
+			categoryId: allocations.categoryId,
+			categoryBreakdown: allocations.categoryBreakdown,
 			// Boolean only: other entities' ids and amounts are never selected.
 			sharedOrder: sql<boolean>`exists (select 1 from ${allocations} a2 where a2.order_id = ${orders.id} and a2.entity_id <> ${grant.entityId})`,
 			hasInvoice: sql<boolean>`${evidenceCountForOrder(grant.ownerId)}>0`,
 		})
 		.from(allocations)
 		.innerJoin(orders, eq(orders.id, allocations.orderId))
-		.leftJoin(
-			categories,
+		.where(
 			and(
-				eq(categories.id, allocations.categoryId),
-				eq(categories.ownerId, grant.ownerId),
+				...allocationScope(grant, range),
+				orderId ? eq(orders.id, orderId) : undefined,
 			),
-		)
-		.where(and(...allocationScope(grant, range)));
+		);
+}
+
+type SharedBase = Awaited<ReturnType<typeof sharedRowsQuery>>[number];
+function grouped<T extends { orderId: string }>(rows: T[]) {
+	const map = new Map<string, T[]>();
+	for (const row of rows) {
+		const group = map.get(row.orderId) ?? [];
+		group.push(row);
+		map.set(row.orderId, group);
+	}
+	return map;
+}
+
+// Refund spreading needs the whole order as a denominator. Return only the granted slice.
+async function sharedMoney(reader: Reader, scope: Scope, rows: SharedBase[]) {
+	const names = new Map(
+		(
+			await reader
+				.select({
+					id: categories.id,
+					name: categories.name,
+					code: categories.code,
+				})
+				.from(categories)
+				.where(eq(categories.ownerId, scope.ownerId))
+		).map((c) => [c.id, c]),
+	);
+	const result = [];
+	for (let start = 0; start < rows.length; start += 1000) {
+		const batch = rows.slice(start, start + 1000);
+		const allowed = reader
+			.select({ id: orders.id })
+			.from(orders)
+			.innerJoin(allocations, eq(allocations.orderId, orders.id))
+			.where(
+				and(
+					...allocationScope(scope),
+					inArray(
+						orders.id,
+						batch.map((row) => row.orderId),
+					),
+				),
+			);
+		const credits = grouped(
+			await reader
+				.select({
+					orderId: refunds.orderId,
+					orderItemId: refunds.orderItemId,
+					amountMinor: refunds.amountMinor,
+					currency: refunds.currency,
+					status: refunds.status,
+				})
+				.from(refunds)
+				.where(
+					and(
+						eq(refunds.ownerId, scope.ownerId),
+						inArray(refunds.orderId, allowed),
+						eq(refunds.status, "refunded"),
+					),
+				)
+				.orderBy(sql`${refunds.orderItemId} is null`, refunds.id),
+		);
+		const refundedIds = [...credits.keys()];
+		const all = grouped(
+			refundedIds.length
+				? await reader
+						.select({
+							orderId: orders.id,
+							primary: orders.entityId,
+							categoryId: orders.categoryId,
+							id: allocations.id,
+							entityId: allocations.entityId,
+							currency: allocations.currency,
+							amountMinor: allocations.amountMinor,
+						})
+						.from(orders)
+						.innerJoin(allocations, eq(allocations.orderId, orders.id))
+						.where(
+							and(
+								eq(orders.ownerId, scope.ownerId),
+								inArray(orders.id, refundedIds),
+								inArray(orders.id, allowed),
+							),
+						)
+				: [],
+		);
+		const items = grouped(
+			refundedIds.length
+				? await reader
+						.select({
+							orderId: orderItems.orderId,
+							id: orderItems.id,
+							entityId: orderItems.entityId,
+							categoryId: orderItems.categoryId,
+						})
+						.from(orderItems)
+						.where(
+							and(
+								inArray(orderItems.orderId, refundedIds),
+								inArray(orderItems.orderId, allowed),
+							),
+						)
+				: [],
+		);
+		for (const { categoryId, categoryBreakdown, ...row } of batch) {
+			const parts = categoryBreakdown?.length
+				? categoryBreakdown
+				: [{ categoryId, amountMinor: row.amountMinor }];
+			const weights = new Map(parts.map((p) => [p.categoryId, p.amountMinor]));
+			const portions = all.get(row.orderId) ?? [];
+			const lines = items.get(row.orderId) ?? [];
+			const primary = portions[0]?.primary ?? null;
+			const received = credits.get(row.orderId) ?? [];
+			const netMinor =
+				netAllocations({
+					allocations: portions,
+					items: lines,
+					refunds: received,
+					primaryEntityId: primary,
+				}).find((a) => a.id === row.allocationId)?.netMinor ?? row.amountMinor;
+			for (const credit of received) {
+				const item = lines.find((i) => i.id === credit.orderItemId);
+				if (
+					!item ||
+					(item.entityId ?? primary) !== scope.entityId ||
+					credit.currency.toUpperCase() !== row.currency.toUpperCase()
+				)
+					continue;
+				const key = item.categoryId ?? portions[0]?.categoryId ?? null;
+				if (weights.has(key))
+					weights.set(
+						key,
+						Math.max(0, (weights.get(key) ?? 0) - credit.amountMinor),
+					);
+			}
+			const net = distribute(netMinor, weights, categoryId);
+			const breakdown = parts.map((p) => {
+				const c = p.categoryId ? names.get(p.categoryId) : undefined;
+				const remaining =
+					netMinor === row.amountMinor
+						? p.amountMinor
+						: (net.get(p.categoryId) ?? 0);
+				return {
+					categoryId: c?.id ?? null,
+					name: c?.name ?? null,
+					code: c?.code ?? null,
+					amountMinor: p.amountMinor,
+					refundedMinor: p.amountMinor - remaining,
+					netMinor: remaining,
+				};
+			});
+			if (
+				breakdown.reduce((s, p) => s + p.netMinor, 0) !== netMinor ||
+				breakdown.reduce((s, p) => s + p.amountMinor, 0) !== row.amountMinor
+			)
+				throw new SharingError(
+					"CONFLICT",
+					"Review the category breakdown before sharing.",
+				);
+			const single = breakdown.length === 1 ? breakdown[0] : undefined;
+			result.push({
+				...row,
+				refundedMinor: row.amountMinor - netMinor,
+				netMinor,
+				categoryBreakdown: breakdown,
+				categoryName: single?.name ?? null,
+				categoryCode: single?.code ?? null,
+			});
+		}
+	}
+	return result;
 }
 
 export async function getSharedSummaryForGrantee(
 	grant: Grant,
 	range: SharedRange,
 ) {
-	const rows = await db
-		.select({
-			orderDate: orders.orderDate,
-			currency: allocations.currency,
-			amountMinor: allocations.amountMinor,
-			reimbursementStatus: allocations.reimbursementStatus,
-		})
-		.from(allocations)
-		.innerJoin(orders, eq(orders.id, allocations.orderId))
-		.where(and(...allocationScope(grant, { from: range.from, to: range.to })));
-	const totals = new Map<string, number>();
+	const rows = await sharedMoney(
+		db,
+		grant,
+		await sharedRowsQuery(grant, range),
+	);
+	const totals = new Map<
+		string,
+		{
+			currency: string;
+			totalMinor: number;
+			refundedMinor: number;
+			netMinor: number;
+		}
+	>();
+	const byCategory = new Map<
+		string,
+		(typeof rows)[number]["categoryBreakdown"][number] & { currency: string }
+	>();
 	const reimbursement = new Map<
 		string,
 		{ status: string; currency: string; totalMinor: number }
 	>();
 	for (const row of rows) {
-		totals.set(row.currency, (totals.get(row.currency) ?? 0) + row.amountMinor);
+		const sum = totals.get(row.currency) ?? {
+			currency: row.currency,
+			totalMinor: 0,
+			refundedMinor: 0,
+			netMinor: 0,
+		};
+		sum.totalMinor += row.amountMinor;
+		sum.refundedMinor += row.refundedMinor;
+		sum.netMinor += row.netMinor;
+		totals.set(row.currency, sum);
+		for (const part of row.categoryBreakdown) {
+			const key = `${row.currency}|${part.categoryId}`;
+			const current = byCategory.get(key) ?? {
+				...part,
+				currency: row.currency,
+				amountMinor: 0,
+				refundedMinor: 0,
+				netMinor: 0,
+			};
+			current.amountMinor += part.amountMinor;
+			current.refundedMinor += part.refundedMinor;
+			current.netMinor += part.netMinor;
+			byCategory.set(key, current);
+		}
 		if (row.reimbursementStatus !== "none") {
 			const key = `${row.reimbursementStatus}|${row.currency}`;
 			const bucket = reimbursement.get(key) ?? {
@@ -588,17 +790,15 @@ export async function getSharedSummaryForGrantee(
 				currency: row.currency,
 				totalMinor: 0,
 			};
-			bucket.totalMinor += row.amountMinor;
+			bucket.totalMinor += row.netMinor;
 			reimbursement.set(key, bucket);
 		}
 	}
 	return {
 		entity: grant.entity,
 		orderCount: rows.length,
-		totals: [...totals.entries()].map(([currency, totalMinor]) => ({
-			currency,
-			totalMinor,
-		})),
+		totals: [...totals.values()],
+		byCategory: [...byCategory.values()],
 		months: monthlyTotals(rows),
 		reimbursement: [...reimbursement.values()],
 	};
@@ -621,7 +821,12 @@ export async function listSharedOrdersForGrantee(
 			.innerJoin(orders, eq(orders.id, allocations.orderId))
 			.where(and(...allocationScope(grant, input))),
 	]);
-	return { rows, total: total?.n ?? 0, limit, offset };
+	return {
+		rows: await sharedMoney(db, grant, rows),
+		total: total?.n ?? 0,
+		limit,
+		offset,
+	};
 }
 export type SharedOrderRow = Awaited<
 	ReturnType<typeof listSharedOrdersForGrantee>
@@ -659,33 +864,13 @@ export async function getSharedOrderForGrantee(grant: Grant, orderId: string) {
 			),
 		);
 	if (!order) throw new SharingError("NOT_FOUND", "Order not found.");
-	const allocationRows = await db
-		.select({
-			entityId: allocations.entityId,
-			amountMinor: allocations.amountMinor,
-			currency: allocations.currency,
-			reimbursable: allocations.reimbursable,
-			reimbursementStatus: allocations.reimbursementStatus,
-			categoryId: allocations.categoryId,
-		})
-		.from(allocations)
-		.where(eq(allocations.orderId, order.id));
-	const slice = allocationSlice(allocationRows, grant.entityId);
-	if (!slice.own) throw new SharingError("NOT_FOUND", "Order not found.");
-	const own = slice.own;
-	const [category, itemRows, docRows] = await Promise.all([
-		own.categoryId
-			? db
-					.select({ name: categories.name, code: categories.code })
-					.from(categories)
-					.where(
-						and(
-							eq(categories.id, own.categoryId),
-							eq(categories.ownerId, grant.ownerId),
-						),
-					)
-					.then((rows) => rows[0] ?? null)
-			: Promise.resolve(null),
+	const [own] = await sharedMoney(
+		db,
+		grant,
+		await sharedRowsQuery(grant, {}, db, order.id),
+	);
+	if (!own) throw new SharingError("NOT_FOUND", "Order not found.");
+	const [itemRows, docRows] = await Promise.all([
 		db
 			.select({
 				id: orderItems.id,
@@ -727,10 +912,13 @@ export async function getSharedOrderForGrantee(grant: Grant, orderId: string) {
 			currency: own.currency,
 			reimbursable: own.reimbursable,
 			reimbursementStatus: own.reimbursementStatus,
-			categoryName: category?.name ?? null,
-			categoryCode: category?.code ?? null,
+			categoryName: own.categoryName,
+			categoryCode: own.categoryCode,
+			categoryBreakdown: own.categoryBreakdown,
+			netMinor: own.netMinor,
+			refundedMinor: own.refundedMinor,
 		},
-		sharedOrder: slice.shared,
+		sharedOrder: own.sharedOrder,
 		items: itemsForEntity(itemRows, primaryEntityId, grant.entityId).map(
 			({ entityId: _e, ...item }) => item,
 		),
@@ -864,8 +1052,13 @@ export async function exportSharedCsvForGrantee(
 	grant: Grant,
 	range: SharedRange,
 ) {
-	const rows = await sharedRowsQuery(grant, range).orderBy(
-		asc(orders.orderDate),
+	const rows = await sharedMoney(
+		db,
+		grant,
+		await sharedRowsQuery(grant, range).orderBy(
+			asc(orders.orderDate),
+			asc(orders.id),
+		),
 	);
 	const csv = toCsv(
 		[
@@ -876,32 +1069,38 @@ export async function exportSharedCsvForGrantee(
 			"order_status",
 			"category_code",
 			"category",
-			"amount",
+			"gross",
+			"refunded",
+			"net",
 			"currency",
 			"reimbursable",
 			"reimbursement_status",
 			"shared_order",
 			"has_invoice",
 		],
-		rows.map((row) => [
-			row.orderDate,
-			row.source,
-			row.merchantName,
-			row.externalOrderId,
-			row.status,
-			row.categoryCode,
-			row.categoryName,
-			minorToDecimal(row.amountMinor, row.currency),
-			row.currency,
-			row.reimbursable,
-			row.reimbursementStatus,
-			row.sharedOrder,
-			row.hasInvoice,
-		]),
+		rows.flatMap((row) =>
+			row.categoryBreakdown.map((part) => [
+				row.orderDate,
+				row.source,
+				row.merchantName,
+				row.externalOrderId,
+				row.status,
+				part.code,
+				part.name ?? "Uncategorized",
+				minorToDecimal(part.amountMinor, row.currency),
+				minorToDecimal(part.refundedMinor, row.currency),
+				minorToDecimal(part.netMinor, row.currency),
+				row.currency,
+				row.reimbursable,
+				row.reimbursementStatus,
+				row.sharedOrder,
+				row.hasInvoice,
+			]),
+		),
 	);
 	await audit(db, grant.viewerId, "share.exported", grant.shareId, {
 		entityId: grant.entityId,
-		rows: rows.length,
+		rows: rows.reduce((sum, row) => sum + row.categoryBreakdown.length, 0),
 		from: range.from ?? null,
 		to: range.to ?? null,
 	});
@@ -990,9 +1189,13 @@ async function shareProjection(
 			),
 		);
 	if (!entity) throw new SharingError("NOT_FOUND", "Entity not found.");
-	const rows = await sharedRowsQuery(scope, {}, reader).orderBy(
-		desc(orders.orderDate),
-		asc(allocations.id),
+	const rows = await sharedMoney(
+		reader,
+		scope,
+		await sharedRowsQuery(scope, {}, reader).orderBy(
+			desc(orders.orderDate),
+			asc(allocations.id),
+		),
 	);
 	const headers = await reader
 		.select({
@@ -1046,17 +1249,8 @@ async function shareProjection(
 		.where(and(...allocationScope(scope)))
 		.orderBy(asc(documents.id));
 	const byId = new Map(headers.map((row) => [row.orderId, row]));
-	function byOrder<T extends { orderId: string }>(values: T[]) {
-		const result = new Map<string, T[]>();
-		for (const value of values) {
-			const group = result.get(value.orderId) ?? [];
-			group.push(value);
-			result.set(value.orderId, group);
-		}
-		return result;
-	}
-	const linesByOrder = byOrder(items);
-	const filesByOrder = byOrder(files);
+	const linesByOrder = grouped(items);
+	const filesByOrder = grouped(files);
 	const projection = {
 		email,
 		entityId: scope.entityId,

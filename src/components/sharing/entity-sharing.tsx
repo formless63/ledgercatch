@@ -30,6 +30,8 @@ import {
 	revokeEntityShare,
 } from "#/features/sharing/sharing.functions";
 
+import { SharedCategories } from "./category-split";
+
 const sharingKey = ["sharing", "owner"] as const;
 
 const STATUS_TONES = {
@@ -211,13 +213,15 @@ export function EntitySharing({ entityId }: { entityId?: string } = {}) {
 							<div key={order.allocationId} className="space-y-1 py-2">
 								<div>
 									{order.orderDate} · {order.merchantName || order.source} ·{" "}
-									{order.externalOrderId} ·{" "}
-									{formatMoney(order.amountMinor, order.currency)}{" "}
+									{order.externalOrderId} · Gross{" "}
+									{formatMoney(order.amountMinor, order.currency)} · Net{" "}
+									{formatMoney(order.netMinor, order.currency)}{" "}
 									{order.sharedOrder && <Tag tone="warning">Mixed order</Tag>}
 								</div>
 								<div className="text-muted-foreground">
-									{order.categoryName} {order.categoryCode} · {order.status} ·{" "}
-									{order.reviewState} · {order.reimbursementStatus}{" "}
+									<SharedCategories value={order} />
+									{order.status} · {order.reviewState} ·{" "}
+									{order.reimbursementStatus}{" "}
 									{order.paymentLast4 && (
 										<> · Card ending {order.paymentLast4}</>
 									)}{" "}
