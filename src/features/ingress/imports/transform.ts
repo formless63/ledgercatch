@@ -35,6 +35,8 @@ export type BuildOrdersInput = {
 	/** 1-based sheet row number of rows[0] (for error messages). */
 	firstRowNumber?: number;
 	maxErrors?: number;
+	/** Server uses SHA-256. The client only needs a short preview label. */
+	digest?: (value: string) => string;
 };
 
 export type BuildOrdersResult = {
@@ -232,6 +234,7 @@ export function buildOrders(input: BuildOrdersInput): BuildOrdersResult {
 
 	const hasIdSpec = Boolean(mapping.fields.externalOrderId);
 	const groups = new Map<string, Group>();
+	const occurrences = new Map<string, number>();
 	rows.forEach((row, index) => {
 		const number = first + index;
 		if (!row.some((cell) => cleanCell(cell))) return;
@@ -246,22 +249,24 @@ export function buildOrders(input: BuildOrdersInput): BuildOrdersResult {
 				pushError(number, "Missing order ID");
 				return;
 			}
-			// No id column: one order per row, keyed by its content.
-			id = `row-${fnv(
-				[
-					get(row, "orderDate"),
-					get(row, "merchantName"),
-					get(row, "total"),
-					get(row, "title"),
-				].join("|"),
-			)}`;
+			// No order number means every occurrence is a separate purchase.
+			const normalized = JSON.stringify([
+				headers.map(cleanCell),
+				row.map(cleanCell),
+				get(row, "merchantName"),
+				get(row, "currency") || mapping.options.currency,
+				get(row, "paymentHint"),
+			]);
+			const occurrence = (occurrences.get(normalized) ?? 0) + 1;
+			occurrences.set(normalized, occurrence);
+			id = `row-${(input.digest ?? fnv)(normalized)}-${occurrence}`;
 		}
 		id = id.replace(/^#/, "").trim().slice(0, 200);
 		const merchantKey =
 			mapping.source === "generic"
 				? merchantSlug(get(row, "merchantName"))
 				: "";
-		const key = `${merchantKey}\u0000${id}`;
+		const key = hasIdSpec ? `${merchantKey}\u0000${id}` : String(number);
 		let group = groups.get(key);
 		if (!group) {
 			group = { key, id, rows: [] };

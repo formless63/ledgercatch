@@ -1,8 +1,9 @@
 /** Server implementations for the spreadsheet import UI (owner-scoped). */
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, notInArray, sql } from "drizzle-orm";
 import { db } from "#/db";
 import { requireUser } from "#/features/ledger/ledger.server";
-import { sendJob } from "#/integrations/jobs/client.server";
+import { captures } from "#/features/ledger/schema";
+import { sendJobInTransaction } from "#/integrations/jobs/client.server";
 import { imports, importTemplates } from "../schema";
 import {
 	loadImportBytes,
@@ -21,7 +22,7 @@ async function ownedImport(ownerId: string, id: string) {
 	return row;
 }
 
-function summary(row: typeof imports.$inferSelect) {
+function summary(row: typeof imports.$inferSelect, rejected = 0) {
 	const preview = (row.preview ?? {}) as Partial<ImportPreview>;
 	return {
 		id: row.id,
@@ -30,6 +31,15 @@ function summary(row: typeof imports.$inferSelect) {
 		status: row.status,
 		rowCount: row.rowCount,
 		ordersCreated: row.ordersCreated,
+		staged: Math.max(
+			0,
+			(preview.stats?.newCaptures ?? 0) -
+				row.ordersCreated -
+				row.ordersUpdated -
+				rejected,
+		),
+		rejected: rejected + (preview.stats?.errorRows ?? 0),
+		possibleDuplicates: preview.possibleDuplicates?.length ?? 0,
 		ordersUpdated: row.ordersUpdated,
 		error: row.error,
 		createdAt: row.createdAt.toISOString(),
@@ -50,15 +60,39 @@ export async function listImports() {
 		.where(eq(imports.ownerId, user.id))
 		.orderBy(desc(imports.createdAt))
 		.limit(50);
-	return rows.map(summary);
+	const counts = await rejectedByRun(user.id);
+	return rows.map((row) =>
+		summary(row, counts.get(String(row.preview?.runId ?? row.id)) ?? 0),
+	);
 }
 
+async function rejectedByRun(ownerId: string) {
+	const run = sql<string>`${captures.bodyJson}->>'runId'`;
+	const failures = await db
+		.select({ run, count: sql<number>`count(*)::int` })
+		.from(captures)
+		.where(
+			and(
+				eq(captures.ownerId, ownerId),
+				eq(captures.channel, "import"),
+				sql`not (${captures.bodyJson} ? 'committed')`,
+				notInArray(captures.status, ["pending", "parsed"]),
+			),
+		)
+		.groupBy(run);
+	return new Map(failures.map((r) => [r.run, r.count]));
+}
 export async function getImport(id: string) {
 	const user = await requireUser();
 	const row = await ownedImport(user.id, id);
 	const preview = (row.preview ?? null) as ImportPreview | null;
 	return {
-		...summary(row),
+		...summary(
+			row,
+			(await rejectedByRun(user.id)).get(preview?.runId ?? row.id) ?? 0,
+		),
+		runId: preview?.runId ?? null,
+		review: preview?.possibleDuplicates ?? [],
 		templateId: row.templateId,
 		preview: preview
 			? {
@@ -79,7 +113,8 @@ export async function getImport(id: string) {
 export async function changeImportSheet(input: { id: string; sheet: string }) {
 	const user = await requireUser();
 	const row = await ownedImport(user.id, input.id);
-	if (row.status === "processing") throw new Error("Import is running");
+	if (row.status === "mapped" || row.status === "processing")
+		throw new Error("Import is running");
 	if (!row.documentId) throw new Error("The uploaded file is no longer stored");
 	const bytes = await loadImportBytes(user.id, row.documentId);
 	const { preview, mapping, templateId } = await previewSpreadsheet({
@@ -98,7 +133,7 @@ export async function changeImportSheet(input: { id: string; sheet: string }) {
 			rowCount: preview.totalRows,
 			status: "uploaded",
 		})
-		.where(eq(imports.id, row.id));
+		.where(and(eq(imports.ownerId, user.id), eq(imports.id, row.id)));
 	return { ok: true };
 }
 
@@ -125,7 +160,12 @@ async function insertTemplate(
 				options: {},
 				updatedAt: new Date(),
 			})
-			.where(eq(importTemplates.id, existing.id));
+			.where(
+				and(
+					eq(importTemplates.ownerId, ownerId),
+					eq(importTemplates.id, existing.id),
+				),
+			);
 		return existing.id;
 	}
 	const [row] = await db
@@ -149,6 +189,8 @@ export async function saveImportTemplate(input: {
 }) {
 	const user = await requireUser();
 	const row = await ownedImport(user.id, input.id);
+	if (row.status === "mapped" || row.status === "processing")
+		throw new Error("Import is running");
 	const headers = (row.preview as Partial<ImportPreview> | null)?.headers ?? [];
 	const templateId = await insertTemplate(
 		user.id,
@@ -158,8 +200,11 @@ export async function saveImportTemplate(input: {
 	);
 	await db
 		.update(imports)
-		.set({ templateId, mapping: input.mapping })
-		.where(eq(imports.id, row.id));
+		.set({
+			templateId,
+			...(row.status === "uploaded" ? { mapping: input.mapping } : {}),
+		})
+		.where(and(eq(imports.ownerId, user.id), eq(imports.id, row.id)));
 	return { templateId };
 }
 
@@ -170,29 +215,91 @@ export async function startImport(input: {
 }) {
 	const user = await requireUser();
 	const row = await ownedImport(user.id, input.id);
-	if (row.status === "processing") throw new Error("Import is already running");
+	if (row.status === "mapped" || row.status === "processing")
+		throw new Error("Import is already running");
 	const fields = input.mapping.fields;
 	if (!fields.externalOrderId && !fields.total && !fields.title)
 		throw new Error("Map at least an order ID, a total or an item title");
-	await db
-		.update(imports)
-		.set({
-			mapping: input.mapping,
-			source: input.mapping.source,
-			status: "mapped",
-			error: null,
-			finishedAt: null,
-		})
-		.where(eq(imports.id, row.id));
-	await sendJob("imports.process", { importId: row.id });
-	return { queued: true };
+	return enqueueImport(
+		user.id,
+		row,
+		{
+			...row.preview,
+			runId: crypto.randomUUID(),
+			decisions: {},
+			possibleDuplicates: [],
+			stats: undefined,
+			errors: [],
+		},
+		input.mapping,
+	);
+}
+
+export async function reviewImport(input: {
+	id: string;
+	runId: string;
+	decisions: Array<{ row: number; decision: "keep" | "skip" }>;
+}) {
+	const user = await requireUser();
+	const row = await ownedImport(user.id, input.id);
+	const preview = row.preview as Partial<ImportPreview>;
+	if (row.status !== "done" || preview.runId !== input.runId)
+		throw new Error("Import changed. Refresh before deciding.");
+	const decisions = { ...preview.decisions };
+	const allowed = new Set(preview.possibleDuplicates?.map((item) => item.row));
+	for (const { row, decision } of input.decisions) {
+		if (!allowed.delete(row)) throw new Error("Selection changed");
+		decisions[String(row)] = decision;
+	}
+	return enqueueImport(user.id, row, { ...preview, decisions });
+}
+
+async function enqueueImport(
+	ownerId: string,
+	row: typeof imports.$inferSelect,
+	preview: Partial<ImportPreview>,
+	mapping?: ImportMapping,
+) {
+	return db.transaction(async (tx) => {
+		const [updated] = await tx
+			.update(imports)
+			.set({
+				...(mapping
+					? {
+							mapping,
+							source: mapping.source,
+							ordersCreated: 0,
+							ordersUpdated: 0,
+						}
+					: {}),
+				preview,
+				status: "mapped",
+				error: null,
+				finishedAt: null,
+			})
+			.where(
+				and(
+					eq(imports.id, row.id),
+					eq(imports.ownerId, ownerId),
+					notInArray(imports.status, ["mapped", "processing"]),
+					sql`${imports.preview} is not distinct from ${JSON.stringify(row.preview)}::jsonb`,
+				),
+			)
+			.returning({ id: imports.id });
+		if (!updated) throw new Error("Import changed. Refresh before continuing.");
+		await sendJobInTransaction(tx, "imports.process", { importId: row.id });
+		return { queued: true };
+	});
 }
 
 export async function deleteImport(id: string) {
 	const user = await requireUser();
 	const row = await ownedImport(user.id, id);
-	if (row.status === "processing") throw new Error("Import is running");
-	await db.delete(imports).where(eq(imports.id, row.id));
+	if (row.status === "mapped" || row.status === "processing")
+		throw new Error("Import is running");
+	await db
+		.delete(imports)
+		.where(and(eq(imports.ownerId, user.id), eq(imports.id, row.id)));
 	return { ok: true };
 }
 
