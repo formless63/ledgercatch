@@ -5,6 +5,7 @@ import { db } from "#/db";
 import { publishLedgerEvent } from "./events.server";
 import type { ruleInput } from "./inputs";
 import { audit, recomputeAllocations, type Tx } from "./orders.server";
+import { pendingImpact } from "./payer.server";
 import type { reviewInput } from "./review-input";
 import {
 	evaluateRules,
@@ -156,6 +157,15 @@ async function buildPlan(
 	const predicates = [eq(orders.ownerId, ownerId)];
 	if (manual) {
 		predicates.push(selected(manual.ids));
+		if (manual.hintGroup) {
+			predicates.push(
+				eq(orders.source, manual.hintGroup.source),
+				eq(orders.paymentHint, manual.hintGroup.hint),
+				eq(orders.reviewState, "inbox"),
+				isNull(orders.paymentMethodId),
+				sql`${orders.status} <> 'cancelled' and not ('paymentMethodId'=any(${orders.manualFields}))`,
+			);
+		}
 		if (manual.filters) {
 			const { orderListConditionsForOwner } = await import("./ledger.server");
 			predicates.push(...orderListConditionsForOwner(ownerId, manual.filters));
@@ -198,6 +208,8 @@ async function buildPlan(
 		.select({
 			id: paymentMethods.id,
 			last4: paymentMethods.last4,
+			archivedAt: paymentMethods.archivedAt,
+			label: paymentMethods.label,
 			payingEntityId: paymentMethods.payingEntityId,
 		})
 		.from(paymentMethods)
@@ -283,7 +295,20 @@ async function buildPlan(
 			},
 		];
 	});
+	const target = manual?.changes.paymentMethodId;
+	if (manual?.hintGroup && (!target || cards.get(target)?.archivedAt))
+		throw stale();
+	const funding =
+		manual && target !== undefined && Object.keys(manual.changes).length === 1
+			? await pendingImpact(
+					tx,
+					ownerId,
+					manual.ids,
+					cards.get(target ?? "")?.payingEntityId ?? null,
+				)
+			: null;
 	const token = digest([
+		funding,
 		ownerId,
 		input,
 		active,
@@ -293,6 +318,7 @@ async function buildPlan(
 	]);
 	return {
 		token,
+		funding,
 		scanned: rows.length,
 		rows: planned,
 		totals: [...totals].map(([currency, v]) => ({ currency, ...v })),

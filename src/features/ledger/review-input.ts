@@ -16,6 +16,7 @@ export const reviewInput = z.discriminatedUnion("mode", [
 		mode: z.literal("manual"),
 		ids: z.array(z.string().uuid()).min(1),
 		filters: orderListInput.optional(),
+		hintGroup: z.object({ source: z.string(), hint: z.string() }).optional(),
 		changes: reviewChanges,
 	}),
 ]);

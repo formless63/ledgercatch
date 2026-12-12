@@ -187,6 +187,26 @@ export function useReviewBatch(onCommit?: (input: ReviewRequest) => void) {
 							</span>
 						))}
 					</div>
+					{plan.funding && (
+						<div>
+							{plan.funding.pending.map((p) => (
+								<p key={p.currency}>
+									Pending reimbursement · {p.changed} changes · {p.countBefore}{" "}
+									(<Money minor={p.before} currency={p.currency} />) →{" "}
+									{p.countAfter} (
+									<Money minor={p.after} currency={p.currency} />)
+								</p>
+							))}
+							{plan.funding.pending.length === 0 &&
+								"No pending reimbursement changes"}
+							{plan.funding.protectedLines > 0 && (
+								<p className="text-destructive">
+									{plan.funding.protectedLines} locked claim lines. Review
+									separately before changing methods.
+								</p>
+							)}
+						</div>
+					)}
 					{plan.unallocated > 0 && (
 						<p className="text-amber-700 dark:text-amber-300">
 							{plan.unallocated} without allocation ·{" "}
@@ -222,7 +242,9 @@ export function useReviewBatch(onCommit?: (input: ReviewRequest) => void) {
 					</Button>
 					<Button
 						variant="primary"
-						disabled={!plan.changed || apply.isPending}
+						disabled={
+							!plan.changed || apply.isPending || !!plan.funding?.protectedLines
+						}
 						onClick={() => apply.mutate(pending)}
 					>
 						Apply reviewed changes
