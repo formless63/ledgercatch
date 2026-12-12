@@ -42,6 +42,7 @@ import {
 	listSharedOrders,
 } from "#/features/sharing/sharing.functions";
 import { cn } from "#/lib/utils";
+import { SharedCategories } from "./category-split";
 
 export const shareKeys = {
 	mine: ["share", "mine"] as const,
@@ -324,22 +325,25 @@ export function SharedExpenses({
 					onClick={() => csv.mutate()}
 				>
 					<IconDownload />
-					Export CSV
+					Export CSV by category
 				</Button>
 			</div>
 
 			<div className="grid gap-2 sm:grid-cols-3">
 				<StatTile
-					label="Total allocated"
+					label="Gross allocated"
 					value={
 						data?.totals.length ? (
 							<span className="flex flex-col">
 								{data.totals.map((t) => (
-									<Money
-										key={t.currency}
-										minor={t.totalMinor}
-										currency={t.currency}
-									/>
+									<span key={t.currency}>
+										<Money minor={t.totalMinor} currency={t.currency} />
+										<span className="block text-xs font-normal">
+											Refunded{" "}
+											<Money minor={t.refundedMinor} currency={t.currency} /> ·
+											Net <Money minor={t.netMinor} currency={t.currency} />
+										</span>
+									</span>
 								))}
 							</span>
 						) : (
@@ -349,7 +353,7 @@ export function SharedExpenses({
 				/>
 				<StatTile label="Orders" value={data?.orderCount ?? "—"} />
 				<StatTile
-					label="Reimbursement"
+					label="Net by reimbursement status"
 					value={
 						data?.reimbursement.length ? (
 							<span className="flex flex-col gap-0.5 text-xs font-normal">
@@ -371,7 +375,7 @@ export function SharedExpenses({
 			</div>
 
 			<div className="grid gap-3 lg:grid-cols-[16rem_minmax(0,1fr)]">
-				<Panel title="Monthly totals" bodyClassName="p-0">
+				<Panel title="Monthly gross" bodyClassName="p-0">
 					<table className="w-full text-xs">
 						<tbody>
 							{(data?.months ?? []).map((m) => (
@@ -440,7 +444,7 @@ export function SharedExpenses({
 									<th className="px-2 font-normal">Store</th>
 									<th className="px-2 font-normal">Order</th>
 									<th className="px-2 font-normal">Category</th>
-									<th className="px-2 text-right font-normal">Amount</th>
+									<th className="px-2 text-right font-normal">Net</th>
 									<th className="px-2 font-normal">Reimb.</th>
 									<th className="px-3 font-normal">Inv.</th>
 								</tr>
@@ -476,14 +480,11 @@ export function SharedExpenses({
 												</Tag>
 											)}
 										</td>
-										<td className="truncate px-2 text-muted-foreground">
-											{row.categoryCode ? (
-												<span className="font-mono">{row.categoryCode} </span>
-											) : null}
-											{row.categoryName ?? "—"}
+										<td className="px-2 text-muted-foreground">
+											<SharedCategories value={row} />
 										</td>
 										<td className="px-2 text-right">
-											<Money minor={row.amountMinor} currency={row.currency} />
+											<Money minor={row.netMinor} currency={row.currency} />
 										</td>
 										<td className="px-2">
 											{row.reimbursementStatus !== "none" && (
@@ -568,19 +569,30 @@ export function SharedOrderDetailView({
 			</div>
 			{sharedOrder && (
 				<div className="rounded-sm border border-cyan-500/30 bg-cyan-500/10 px-2 py-1.5 text-[11px] text-cyan-700 dark:text-cyan-400">
-					Shared order: part of this order is allocated to another entity. Only
-					this entity&apos;s share and items are shown; the attached invoice
-					covers the whole order.
+					This order includes other entities. The lines below belong to this
+					entity. Attached invoices and receipts show the entire original
+					purchase.
 				</div>
 			)}
 			<div className="grid gap-2 sm:grid-cols-4">
 				<StatTile
-					label="Allocated amount"
+					label="Net allocated"
 					value={
-						<Money
-							minor={allocation.amountMinor}
-							currency={allocation.currency}
-						/>
+						<Money minor={allocation.netMinor} currency={allocation.currency} />
+					}
+					hint={
+						<>
+							Gross{" "}
+							<Money
+								minor={allocation.amountMinor}
+								currency={allocation.currency}
+							/>{" "}
+							· Refunded{" "}
+							<Money
+								minor={allocation.refundedMinor}
+								currency={allocation.currency}
+							/>
+						</>
 					}
 				/>
 				<StatTile
@@ -588,13 +600,8 @@ export function SharedOrderDetailView({
 					value={formatDate(order.orderDate, "long")}
 				/>
 				<StatTile
-					label="Category"
-					value={
-						<span className="text-sm">
-							{allocation.categoryCode ? `${allocation.categoryCode} · ` : ""}
-							{allocation.categoryName ?? "—"}
-						</span>
-					}
+					label="Categories"
+					value={<SharedCategories value={allocation} />}
 				/>
 				<StatTile
 					label="Reimbursement"

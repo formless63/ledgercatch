@@ -129,6 +129,69 @@ describe.skipIf(!process.env.DATABASE_URL)("close report", async () => {
 			[],
 		);
 	});
+	it("conserves the granted slice in preview, summary, order and CSV after a category-specific refund", async () => {
+		const sharing = await import("../sharing/sharing.server");
+		const grant = {
+			ownerId,
+			entityId: b,
+			viewerId: crypto.randomUUID(),
+			shareId: crypto.randomUUID(),
+			entity: {
+				name: "Studio",
+				shortName: null,
+				kind: "business",
+				color: "sky",
+			},
+		};
+		const [item] = await db
+			.insert(s.orderItems)
+			.values({ orderId, title: "Ticket", entityId: b, categoryId })
+			.returning();
+		if (!item) throw Error();
+		const [credit] = await db
+			.insert(refunds)
+			.values({
+				ownerId,
+				orderId,
+				currency: "JPY",
+				amountMinor: 5,
+				orderItemId: item.id,
+				status: "refunded",
+			})
+			.returning();
+		if (!credit) throw Error();
+		try {
+			const detail = await sharing.getSharedOrderForGrantee(grant, orderId);
+			const rows = await sharing.listSharedOrdersForGrantee(grant, range);
+			const preview = await sharing.previewShareForOwner(ownerId, {
+				entityId: b,
+				email: "viewer@example.test",
+			});
+			const summary = await sharing.getSharedSummaryForGrantee(grant, range);
+			for (const row of [detail.allocation, rows.rows[0], preview.orders[0]])
+				expect(row).toMatchObject({
+					amountMinor: 40,
+					refundedMinor: 9,
+					netMinor: 31,
+					categoryBreakdown: [
+						{ name: "Travel", amountMinor: 15, refundedMinor: 6, netMinor: 9 },
+						{ name: null, amountMinor: 25, refundedMinor: 3, netMinor: 22 },
+					],
+				});
+			expect(summary.totals).toMatchObject([
+				{ totalMinor: 40, refundedMinor: 9, netMinor: 31 },
+			]);
+			expect(summary.byCategory.map((p) => p.netMinor)).toEqual([9, 22]);
+			const { csv } = await sharing.exportSharedCsvForGrantee(grant, range);
+			expect(csv).toContain("category,gross,refunded,net,currency");
+			expect(csv).toContain("Travel,15,6,9,JPY");
+			expect(csv).toContain("Uncategorized,25,3,22,JPY");
+			expect(csv.trim().split("\n")).toHaveLength(3);
+		} finally {
+			await db.delete(refunds).where(eq(refunds.id, credit.id));
+			await db.delete(s.orderItems).where(eq(s.orderItems.id, item.id));
+		}
+	});
 	it("keeps submitted history after page 100, including totals for empty pages", async () => {
 		await db.insert(s.claims).values(
 			Array.from({ length: 103 }, () => ({
