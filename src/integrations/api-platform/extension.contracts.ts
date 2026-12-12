@@ -149,6 +149,8 @@ export const apiOperations: ApiOperation[] = [
 		method: "GET",
 		path: "/api/v1/enrichment/next",
 		summary: "Claim detail requests with expiring leases",
+		description:
+			"Returns pending tasks for eligible stores. Protocol 2 includes a per-attempt lease. Use limit 0 for counts only.",
 		machineAuth: true,
 		tags: ["Extension"],
 		permissions: { orders: ["read"], captures: ["write"] },
