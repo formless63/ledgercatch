@@ -42,8 +42,14 @@ export async function uploadImportDocuments(request: Request) {
 	const userId = session?.user?.id;
 	if (!userId) return Response.json({ error: "Unauthorized" }, { status: 401 });
 	const expected = request.headers.get("X-Capture-Owner");
-	if (expected !== null && expected !== encodeURIComponent(userId))
-		return Response.json({ error: "Account changed" }, { status: 409 });
+	if (expected !== encodeURIComponent(userId))
+		return Response.json(
+			{
+				error:
+					"Account changed or missing. Reload and sign in to the original account.",
+			},
+			{ status: 409 },
+		);
 	let form: FormData;
 	try {
 		form = await readMultipart(

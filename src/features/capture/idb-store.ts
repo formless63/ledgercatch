@@ -83,3 +83,24 @@ export async function openQueueStore(ownerId: string): Promise<{
 		return { store: memoryStore(), persistent: false };
 	}
 }
+
+/** Count only. Never deserialize an unowned receipt into a signed-in page. */
+export async function hasLegacyQueue(factory: IDBFactory) {
+	const legacy = "ledgercatch-capture";
+	if (
+		factory.databases &&
+		!(await factory.databases()).some((db) => db.name === legacy)
+	)
+		return false;
+	const request = factory.open(legacy);
+	request.onupgradeneeded = () => request.transaction?.abort();
+	const db = await promisify(request);
+	try {
+		return (
+			db.objectStoreNames.contains(STORE) &&
+			(await promisify(db.transaction(STORE).objectStore(STORE).count())) > 0
+		);
+	} finally {
+		db.close();
+	}
+}

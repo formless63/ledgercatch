@@ -15,6 +15,7 @@ import {
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { STORE_META } from "#/components/app/format";
+import { hasLegacyQueue } from "#/features/capture/idb-store";
 import { prepareFile } from "#/features/capture/image";
 import type { CaptureMeta } from "#/features/capture/queue";
 import { useBootstrap } from "#/features/ledger/hooks";
@@ -60,6 +61,13 @@ function OwnerCapture({
 }: CaptureProps & { ownerId: string }) {
 	const { queue, snapshot } = useCaptureQueue(ownerId);
 	const online = useOnline();
+	const [legacy, setLegacy] = useState(false);
+	useEffect(() => {
+		if (typeof indexedDB !== "undefined")
+			void hasLegacyQueue(indexedDB)
+				.then(setLegacy)
+				.catch(() => {});
+	}, []);
 	const { activeEntities } = useBootstrap();
 	const camera = useRef<HTMLInputElement>(null);
 	const chooser = useRef<HTMLInputElement>(null);
@@ -300,6 +308,13 @@ function OwnerCapture({
 				</div>
 			</details>
 
+			{legacy && (
+				<p className="rounded-lg border p-3 text-xs">
+					Older uploads on this device have no verified account. They stay on
+					this device, hidden and paused. Check Documents and resubmit any
+					missing originals before clearing browser storage.
+				</p>
+			)}
 			{!snapshot.persistent && (
 				<p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[13px] text-amber-700 dark:text-amber-300">
 					This browser is not keeping an offline copy (private mode or storage
