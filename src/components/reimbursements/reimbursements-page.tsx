@@ -728,6 +728,7 @@ function ClaimsTable({
 										<td className="whitespace-nowrap px-2">
 											<Tag tone={CLAIM_TONES[claim.status] ?? "neutral"}>
 												{claim.status}
+												{claim.amountChangedAt ? " · refund changed" : ""}
 											</Tag>
 											<span className="ml-1.5 font-mono text-[10px] text-muted-foreground">
 												{claim.status === "paid"
@@ -758,6 +759,7 @@ function ClaimsTable({
 										<td className="whitespace-nowrap px-2 text-right">
 											<ClaimActions
 												status={claim.status}
+												changed={!!claim.amountChangedAt}
 												disabled={setStatus.isPending}
 												onStatus={(status) =>
 													setStatus.mutate({ id: claim.id, status })

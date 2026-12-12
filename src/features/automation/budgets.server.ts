@@ -83,12 +83,18 @@ export async function deleteBudgetForOwner(ownerId: string, id: string) {
 async function spentFor(budget: Budget, now: Date) {
 	const window = periodWindow(budget.period, now);
 	const day = sql<string>`coalesce(${orders.orderDate}, (${orders.firstSeenAt} at time zone 'UTC')::date)`;
+	// Mixed allocations contribute only their slice. Historical rows keep
+	// their single recorded category until their next reviewed recomputation.
+	const contribution = budget.categoryId
+		? sql`case when "allocations"."category_breakdown" is null
+ then case when "allocations"."category_id"=${budget.categoryId} then "allocations"."amount_minor" else 0 end
+ else coalesce((select sum((part->>'amountMinor')::bigint) from jsonb_array_elements("allocations"."category_breakdown") part where part->>'categoryId'=${budget.categoryId}),0) end`
+		: allocations.amountMinor;
 	const [row] = await db
 		.select({
-			total:
-				sql<number>`coalesce(sum(${allocations.amountMinor}), 0)::bigint`.mapWith(
-					Number,
-				),
+			total: sql<number>`coalesce(sum(${contribution}), 0)::bigint`.mapWith(
+				Number,
+			),
 		})
 		.from(allocations)
 		.innerJoin(orders, eq(orders.id, allocations.orderId))
@@ -97,9 +103,6 @@ async function spentFor(budget: Budget, now: Date) {
 				eq(orders.ownerId, budget.ownerId),
 				eq(allocations.entityId, budget.entityId),
 				eq(allocations.currency, budget.currency),
-				budget.categoryId
-					? eq(allocations.categoryId, budget.categoryId)
-					: undefined,
 				ne(orders.reviewState, "ignored"),
 				ne(orders.status, "cancelled"),
 				gte(day, window.start),

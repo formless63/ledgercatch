@@ -1,4 +1,4 @@
-import type { ReimbursementStatus } from "./schema";
+import type { CategoryAmount, ReimbursementStatus } from "./schema";
 
 export type AllocationOrderInput = {
 	currency: string | null;
@@ -24,6 +24,7 @@ export type ExistingAllocation = {
 };
 
 export type ComputedAllocation = {
+	categoryBreakdown: CategoryAmount[];
 	entityId: string;
 	categoryId: string | null;
 	amountMinor: number;
@@ -48,12 +49,42 @@ export function effectiveTotal(
 	);
 }
 
-/**
- * Splits an order across entities: each entity gets the share of the order
- * total proportional to its items; rounding remainder goes to the primary
- * entity. Reimbursement status is preserved for entities that stay
- * reimbursable.
- */
+/** Exact largest-remainder split. Zero-weight participants never receive a cent. */
+export function distribute<K extends string | null>(
+	total: number,
+	weights: Map<K, number>,
+	preferred?: K,
+) {
+	if (!Number.isSafeInteger(total))
+		throw new Error("Unsupported allocation amount");
+	const sum = [...weights.values()].reduce((s, v) => s + BigInt(v), 0n);
+	const parts = [...weights]
+		.filter(([, v]) => v > 0)
+		.map(([key, value]) => {
+			const product = BigInt(Math.abs(total)) * BigInt(value);
+			return { key, amount: Number(product / sum), rest: product % sum };
+		})
+		.sort(
+			(a, b) =>
+				Number(b.rest - a.rest) ||
+				(a.key === preferred
+					? -1
+					: b.key === preferred
+						? 1
+						: String(a.key).localeCompare(String(b.key))),
+		);
+	let remaining = Math.abs(total) - parts.reduce((s, p) => s + p.amount, 0);
+	return new Map(
+		parts.map(
+			({ key, amount }) =>
+				[
+					key,
+					(amount + (remaining-- > 0 ? 1 : 0)) * (total < 0 ? -1 : 1),
+				] as const,
+		),
+	);
+}
+
 export function computeAllocations(input: {
 	order: AllocationOrderInput;
 	items: AllocationItemInput[];
@@ -69,31 +100,22 @@ export function computeAllocations(input: {
 	const total = effectiveTotal(order, items);
 
 	const weights = new Map<string, number>();
-	const categoryByEntity = new Map<string, string | null>();
-	let weightSum = 0;
+	const categories = new Map<string, Map<string | null, number>>();
 	for (const item of items) {
 		const entityId = item.entityId ?? primary;
 		const weight = Math.max(0, item.totalMinor ?? 0);
+		if (!weight) continue;
 		weights.set(entityId, (weights.get(entityId) ?? 0) + weight);
-		if (!categoryByEntity.has(entityId) && item.categoryId)
-			categoryByEntity.set(entityId, item.categoryId);
-		weightSum += weight;
+		const categoryId = item.categoryId ?? order.categoryId;
+		const map = categories.get(entityId) ?? new Map<string | null, number>();
+		map.set(categoryId, (map.get(categoryId) ?? 0) + weight);
+		categories.set(entityId, map);
 	}
-
-	const amounts = new Map<string, number>();
-	if (weightSum <= 0 || weights.size <= 1) {
-		amounts.set(primary, total);
-	} else {
-		let assigned = 0;
-		for (const [entityId, weight] of weights) {
-			if (entityId === primary) continue;
-			const share = Math.round((total * weight) / weightSum);
-			amounts.set(entityId, share);
-			assigned += share;
-		}
-		amounts.set(primary, total - assigned);
+	if (!weights.size) {
+		weights.set(primary, 1);
+		categories.set(primary, new Map([[order.categoryId, 1]]));
 	}
-
+	const amounts = distribute(total, weights, primary);
 	const previous = new Map(
 		existing.map((row) => [row.entityId, row.reimbursementStatus]),
 	);
@@ -106,12 +128,20 @@ export function computeAllocations(input: {
 		let reimbursementStatus: ReimbursementStatus = "none";
 		if (reimbursable)
 			reimbursementStatus = prior && prior !== "none" ? prior : "pending";
+		const categoryBreakdown = [
+			...distribute(
+				amountMinor,
+				categories.get(entityId) ?? new Map<string | null, number>(),
+				order.categoryId,
+			),
+		].map(([categoryId, amountMinor]) => ({ categoryId, amountMinor }));
 		result.push({
 			entityId,
+			categoryBreakdown,
 			categoryId:
-				entityId === primary
-					? (order.categoryId ?? categoryByEntity.get(entityId) ?? null)
-					: (categoryByEntity.get(entityId) ?? null),
+				categoryBreakdown.length === 1
+					? (categoryBreakdown[0]?.categoryId ?? null)
+					: null,
 			amountMinor,
 			currency,
 			reimbursable,

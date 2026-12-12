@@ -68,38 +68,44 @@ async function flagDownstream(tx: Tx, orderId: string) {
 
 /* ───────────────────────── per-order view ───────────────────────── */
 
-async function loadOrderRefundContext(orderIds: string[]) {
+async function loadOrderRefundContext(
+	orderIds: string[],
+	reader: Tx | typeof db = db,
+) {
 	if (orderIds.length === 0)
 		return { allocs: [], refundRows: [], items: [], orderRows: [] };
-	const [allocs, refundRows, items, orderRows] = await Promise.all([
-		db
-			.select({
-				id: allocations.id,
-				orderId: allocations.orderId,
-				entityId: allocations.entityId,
-				amountMinor: allocations.amountMinor,
-				currency: allocations.currency,
-			})
-			.from(allocations)
-			.where(inArray(allocations.orderId, orderIds)),
-		db.select().from(refunds).where(inArray(refunds.orderId, orderIds)),
-		db
-			.select({
-				id: orderItems.id,
-				orderId: orderItems.orderId,
-				entityId: orderItems.entityId,
-			})
-			.from(orderItems)
-			.where(inArray(orderItems.orderId, orderIds)),
-		db
-			.select({
-				id: orders.id,
-				entityId: orders.entityId,
-				status: orders.status,
-			})
-			.from(orders)
-			.where(inArray(orders.id, orderIds)),
-	]);
+
+	const allocs = await reader
+		.select({
+			id: allocations.id,
+			orderId: allocations.orderId,
+			entityId: allocations.entityId,
+			amountMinor: allocations.amountMinor,
+			currency: allocations.currency,
+		})
+		.from(allocations)
+		.where(inArray(allocations.orderId, orderIds));
+	const refundRows = await reader
+		.select()
+		.from(refunds)
+		.where(inArray(refunds.orderId, orderIds))
+		.orderBy(sql`${refunds.orderItemId} is null`, refunds.id);
+	const items = await reader
+		.select({
+			id: orderItems.id,
+			orderId: orderItems.orderId,
+			entityId: orderItems.entityId,
+		})
+		.from(orderItems)
+		.where(inArray(orderItems.orderId, orderIds));
+	const orderRows = await reader
+		.select({
+			id: orders.id,
+			entityId: orders.entityId,
+			status: orders.status,
+		})
+		.from(orders)
+		.where(inArray(orders.id, orderIds));
 	return { allocs, refundRows, items, orderRows };
 }
 
@@ -113,8 +119,9 @@ function groupBy<T, K>(rows: T[], key: (row: T) => K) {
 /** Net allocations for many orders (owner already verified by caller). */
 export async function netAllocationsForOrders(
 	orderIds: string[],
+	reader: Tx | typeof db = db,
 ): Promise<Map<string, NetAllocation[]>> {
-	const ctx = await loadOrderRefundContext(orderIds);
+	const ctx = await loadOrderRefundContext(orderIds, reader);
 	const allocByOrder = groupBy(ctx.allocs, (r) => r.orderId);
 	const refundsByOrder = groupBy(ctx.refundRows, (r) => r.orderId);
 	const itemsByOrder = groupBy(ctx.items, (r) => r.orderId);
@@ -168,6 +175,14 @@ async function assertOrderItem(
 	if (!row) throw new Error("Unknown order item");
 }
 
+async function lockOrder(tx: Tx, ownerId: string, orderId: string) {
+	const [row] = await tx
+		.select({ id: orders.id })
+		.from(orders)
+		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)))
+		.for("update");
+	if (!row) throw new Error("NOT_FOUND");
+}
 export async function createRefundForOwner(
 	ownerId: string,
 	input: z.output<typeof refundCreateInput>,
@@ -176,6 +191,7 @@ export async function createRefundForOwner(
 	await assertOrderItem(input.orderId, input.orderItemId);
 	if (input.documentId) await assertOwnedDocuments(ownerId, [input.documentId]);
 	return db.transaction(async (tx) => {
+		await lockOrder(tx, ownerId, input.orderId);
 		const [row] = await tx
 			.insert(refunds)
 			.values({
@@ -223,6 +239,7 @@ export async function updateRefundForOwner(
 	const current = await ownedRefund(ownerId, input.id);
 	const status = input.status ?? current.status;
 	await db.transaction(async (tx) => {
+		await lockOrder(tx, ownerId, current.orderId);
 		await tx
 			.update(refunds)
 			.set({
@@ -254,6 +271,7 @@ export async function updateRefundForOwner(
 export async function deleteRefundForOwner(ownerId: string, id: string) {
 	const current = await ownedRefund(ownerId, id);
 	await db.transaction(async (tx) => {
+		await lockOrder(tx, ownerId, current.orderId);
 		await tx.delete(refunds).where(eq(refunds.id, current.id));
 		await audit(tx, user(ownerId), "order.refund_removed", current.orderId, {
 			refundId: current.id,
@@ -286,6 +304,7 @@ export async function recordRefundFromParsed(
 	},
 ): Promise<{ refundId: string; created: boolean } | null> {
 	const { refund } = input;
+	await lockOrder(tx, input.ownerId, input.orderId);
 	if (!(refund.amountMinor > 0)) return null;
 	const currency = (refund.currency ?? input.currency ?? "USD").toUpperCase();
 	const status = refund.status ?? "requested";
@@ -476,9 +495,10 @@ export async function getNetSpendForOwner(
 export async function claimableAllocationsForOwner(
 	ownerId: string,
 	allocationIds: string[],
+	reader: Tx | typeof db = db,
 ): Promise<Map<string, ClaimDecision>> {
 	if (allocationIds.length === 0) return new Map();
-	const owned = await db
+	const owned = await reader
 		.select({
 			id: allocations.id,
 			orderId: allocations.orderId,
@@ -487,10 +507,14 @@ export async function claimableAllocationsForOwner(
 		.from(allocations)
 		.innerJoin(orders, eq(orders.id, allocations.orderId))
 		.where(
-			and(eq(orders.ownerId, ownerId), inArray(allocations.id, allocationIds)),
+			and(
+				eq(orders.ownerId, ownerId),
+				sql`${orders.reviewState} <> 'ignored'`,
+				inArray(allocations.id, allocationIds),
+			),
 		);
 	const orderIds = [...new Set(owned.map((r) => r.orderId))];
-	const net = await netAllocationsForOrders(orderIds);
+	const net = await netAllocationsForOrders(orderIds, reader);
 	const statusByOrder = new Map(owned.map((r) => [r.orderId, r.status]));
 	const out = new Map<string, ClaimDecision>();
 	for (const [orderId, list] of net) {

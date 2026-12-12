@@ -62,7 +62,7 @@ export async function getTaxSuggestionsForOwner(
 		.from(orders)
 		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)));
 	if (!order) throw new Error("NOT_FOUND");
-	const [allocationRows, items, profiles] = await Promise.all([
+	const [allocationRows, items, profiles, categoryRows] = await Promise.all([
 		db
 			.select({
 				id: allocations.id,
@@ -73,6 +73,7 @@ export async function getTaxSuggestionsForOwner(
 				amountMinor: allocations.amountMinor,
 				currency: allocations.currency,
 				categoryId: allocations.categoryId,
+				categoryBreakdown: allocations.categoryBreakdown,
 				categoryName: categories.name,
 				categoryCode: categories.code,
 				accepted: allocationTax.treatment,
@@ -96,11 +97,22 @@ export async function getTaxSuggestionsForOwner(
 			.from(orderItems)
 			.where(eq(orderItems.orderId, orderId)),
 		getTaxProfiles(ownerId),
+		db
+			.select({ id: categories.id, name: categories.name })
+			.from(categories)
+			.where(eq(categories.ownerId, ownerId)),
 	]);
 	const factor = await usdFactor(order.currency ?? "USD", order.orderDate);
 	return {
 		disclaimer: TAX_DISCLAIMER,
 		allocations: allocationRows.map((row) => {
+			const breakdown =
+				row.categoryBreakdown?.map((part) => ({
+					...part,
+					name:
+						categoryRows.find((c) => c.id === part.categoryId)?.name ??
+						"Uncategorized",
+				})) ?? [];
 			const profile = profileFor(profiles.get(row.entityId));
 			const own = items.filter(
 				(item) => (item.entityId ?? order.entityId) === row.entityId,
@@ -132,6 +144,7 @@ export async function getTaxSuggestionsForOwner(
 				amountMinor: row.amountMinor,
 				currency: row.currency,
 				category: row.categoryName,
+				categoryBreakdown: breakdown,
 				accepted: row.accepted
 					? {
 							treatment: row.accepted,
@@ -143,7 +156,7 @@ export async function getTaxSuggestionsForOwner(
 							amountChanged: row.acceptedAmountMinor !== row.amountMinor,
 						}
 					: null,
-				suggestions: result.suggestions,
+				suggestions: breakdown.length > 1 ? [] : result.suggestions,
 				largeItems: result.largeItems,
 			};
 		}),
