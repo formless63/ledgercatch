@@ -139,7 +139,16 @@ export type ImportStats = {
 };
 
 /** Shape stored in imports.preview (jsonb). */
+export type PossibleDuplicate = {
+	row: number;
+	previousFile: string;
+	previousId: string;
+	description: string;
+};
 export type ImportPreview = {
+	runId?: string;
+	possibleDuplicates?: PossibleDuplicate[];
+	decisions?: Record<string, "keep" | "skip">;
 	sheets: string[];
 	sheet: string | null;
 	/** 0-based index of the header row inside the sheet. */

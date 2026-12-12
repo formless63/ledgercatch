@@ -2,6 +2,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import { db } from "#/db";
 import { maybeQueueEnrichment } from "#/features/ingress/enrichment/queue.server";
 import { settleDetailReceiptsForOwner } from "#/features/ingress/enrichment/receipts.server";
+import { recordImportOutcomeForOwner } from "#/features/ingress/imports/outcome.server";
 import { parseCaptureByKind } from "#/features/ingress/kinds.server";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
 import { extractWithAi } from "#/features/parsing/ai-extract.server";
@@ -349,6 +350,13 @@ export async function processCapture(captureId: string) {
 				holds.push(outcome.reviewReason);
 				continue;
 			}
+			if (capture.kind === "import_row")
+				await recordImportOutcomeForOwner(
+					tx,
+					capture.ownerId,
+					captureId,
+					outcome.created,
+				);
 			if (outcome.created) {
 				await audit(
 					tx,

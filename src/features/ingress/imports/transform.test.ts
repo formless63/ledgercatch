@@ -339,7 +339,7 @@ describe("buildOrders", () => {
 			currency: "GBP",
 			totalMinor: 420,
 		});
-		expect(a.orders[0]?.order.externalOrderId).toMatch(/^row-[0-9a-f]{8}$/);
+		expect(a.orders[0]?.order.externalOrderId).toMatch(/^row-[0-9a-f]{8}-1$/);
 		expect(a.orders[0]?.order.externalOrderId).toBe(
 			b.orders[0]?.order.externalOrderId,
 		);

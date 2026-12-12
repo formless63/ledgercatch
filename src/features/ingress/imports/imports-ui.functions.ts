@@ -48,3 +48,21 @@ export const deleteImportTemplate = createServerFn({ method: "POST" })
 	.handler(async ({ data }) =>
 		(await importsUi()).deleteImportTemplate(data.id),
 	);
+
+export const reviewImport = createServerFn({ method: "POST" })
+	.validator(
+		z.object({
+			id: z.string().uuid(),
+			runId: z.string().uuid(),
+			decisions: z
+				.array(
+					z.object({
+						row: z.number().int().positive(),
+						decision: z.enum(["keep", "skip"]),
+					}),
+				)
+				.min(1)
+				.max(500),
+		}),
+	)
+	.handler(async ({ data }) => (await importsUi()).reviewImport(data));
