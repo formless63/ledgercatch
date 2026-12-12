@@ -9,24 +9,14 @@
 import { browser } from "wxt/browser";
 import type { CaptureDraft } from "@/lib/envelope";
 import type { SubmitOutcome } from "@/lib/messaging";
-import {
-	ALL_SITES_PATTERNS,
-	detectorExcludeMatches,
-	detectorUrlKey,
-	isExcludedUrl,
-} from "@/lib/order-detector";
-import { getSettings, isConfigured, saveSettings } from "@/lib/settings";
-import { getState, setState } from "@/lib/state";
-import { serialized } from "./history";
+import { ALL_SITES_PATTERNS, detectorExcludeMatches, isExcludedUrl } from "@/lib/order-detector";
+import { destination, getSettings, isConfigured, saveSettings } from "@/lib/settings";
+
 import { ingestCapture } from "./ingest";
 
 export const DETECTOR_SCRIPT_ID = "ledgercatch-order-detector";
 /** WXT output path of `entrypoints/order-detector.content.ts`. */
 export const DETECTOR_SCRIPT_FILE = "content-scripts/order-detector.js";
-
-/** "Once per URL" memory: keep 90 days, at most 2000 URLs. */
-const DETECTED_TTL_MS = 90 * 24 * 60 * 60 * 1000;
-const DETECTED_MAX = 2000;
 
 export function hasAllSitesPermission(): Promise<boolean> {
 	return browser.permissions.contains({ origins: ALL_SITES_PATTERNS }).catch(() => false);
@@ -36,7 +26,8 @@ export function hasAllSitesPermission(): Promise<boolean> {
 export async function syncDetector(): Promise<void> {
 	const settings = await getSettings();
 	const granted = await hasAllSitesPermission();
-	const want = settings.autoDetectOrders && settings.passiveCapture && isConfigured(settings) && granted;
+	const want =
+		!settings.paused && settings.autoDetectOrders && settings.passiveCapture && isConfigured(settings) && granted;
 	let existing: { id: string }[] = [];
 	try {
 		existing = await browser.scripting.getRegisteredContentScripts({ ids: [DETECTOR_SCRIPT_ID] });
@@ -73,16 +64,6 @@ export async function onPermissionsRemoved(): Promise<void> {
 	await syncDetector();
 }
 
-function pruneDetected(map: Record<string, number>, now: number): Record<string, number> {
-	return Object.fromEntries(
-		Object.entries(map)
-			.filter(([, ts]) => now - ts < DETECTED_TTL_MS)
-			.sort((a, b) => b[1] - a[1])
-			.slice(0, DETECTED_MAX),
-	);
-}
-
-/** Handler for "capture/detected": validate, apply opt-in + once-per-URL, queue. */
 export async function ingestDetected(draft: CaptureDraft): Promise<SubmitOutcome> {
 	const settings = await getSettings();
 	if (!isConfigured(settings)) return { status: "skipped", reason: "unconfigured" };
@@ -96,14 +77,5 @@ export async function ingestDetected(draft: CaptureDraft): Promise<SubmitOutcome
 		return { status: "invalid", error: "unexpected auto-detected capture" };
 	}
 	if (isExcludedUrl(draft.pageUrl, settings.serverUrl)) return { status: "skipped", reason: "disabled" };
-	const key = detectorUrlKey(draft.pageUrl);
-	const first = await serialized(async () => {
-		const now = Date.now();
-		const map = await getState("detectedUrls");
-		if (map[key] !== undefined && now - map[key] < DETECTED_TTL_MS) return false;
-		await setState("detectedUrls", pruneDetected({ ...map, [key]: now }, now));
-		return true;
-	});
-	if (!first) return { status: "skipped", reason: "duplicate" };
-	return ingestCapture(draft);
+	return ingestCapture(draft, { scope: destination(settings) });
 }

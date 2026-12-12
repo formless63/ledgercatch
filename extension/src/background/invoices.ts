@@ -16,10 +16,10 @@
 import { type DocumentKind, MAX_DOCUMENT_BYTES, MAX_HTML_BYTES, type StoreId } from "@app/shared/capture";
 import { browser } from "wxt/browser";
 import { isRecentDuplicate, rememberHash } from "@/lib/dedupe";
-import { invoiceDocumentHtml, shrinkHtml } from "@/lib/html";
+import { evidenceUrl, minimizeHtml, invoiceDocumentHtml, shrinkHtml } from "@/lib/html";
 import { mouserPdfInvoiceNumber } from "@/lib/mouser-invoices";
 import { type FetchProbeResult, fetchFromPage, grabHtml } from "@/lib/page-probes";
-import { getSettings, isConfigured } from "@/lib/settings";
+import { destination, requireActive, getSettings, isConfigured } from "@/lib/settings";
 import { getState, type InvoiceJob, type InvoiceJobItem, setState } from "@/lib/state";
 import {
 	classifyUrl,
@@ -29,6 +29,8 @@ import {
 	storeForUrl,
 } from "@/lib/stores";
 import { arrayBufferToBase64, base64ToBytes, delay, errorMessage, safeFileName, sha256Hex } from "@/lib/util";
+import { checkInvoiceOrigin, verifyHtmlInvoice, verifyPdfInvoice } from "@/lib/invoice-evidence";
+import { generation } from "./outbox";
 import { serialized } from "./history";
 import { ingestCapture, ingestDocument } from "./ingest";
 import { orderForMouserInvoice } from "./mouser-invoices";
@@ -142,13 +144,16 @@ async function printTabToPdf(tabId: number): Promise<Uint8Array<ArrayBuffer>> {
 }
 
 interface HandleContext {
+	scope: string;
+	version: number;
 	source: StoreId;
 	pageUrl: string;
 	canPrint: boolean;
 }
 
 /** Open the invoice page in a background tab; print it to PDF or snapshot its HTML. */
-async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContext): Promise<"uploaded" | "snapshot"> {
+async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContext): Promise<"queued" | "snapshot"> {
+	await requireActive(ctx.scope);
 	const tab = await browser.tabs.create({ url: candidate.url, active: false });
 	const tabId = tab.id;
 	if (tabId === undefined) throw new Error("could not open invoice tab");
@@ -156,12 +161,25 @@ async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContex
 		await waitForTabComplete(tabId, TAB_LOAD_TIMEOUT_MS);
 		await delay(PRINT_SETTLE_MS);
 		const loaded = await browser.tabs.get(tabId);
-		const finalUrl = loaded.url || candidate.url;
+		const finalUrl = loaded.url ?? "";
+		await requireActive(ctx.scope);
+		checkInvoiceOrigin(ctx.source, ctx.pageUrl, finalUrl);
+		const [res] = await browser.scripting.executeScript({ target: { tabId }, func: grabHtml });
+		const grabbed = res?.result as ReturnType<typeof grabHtml> | undefined;
+		if (!grabbed) throw new Error("could not read invoice page");
+
+		checkInvoiceOrigin(ctx.source, ctx.pageUrl, grabbed.url);
+		verifyHtmlInvoice(grabbed.url, grabbed.html, candidate.externalOrderId);
+		if (grabbed.url !== finalUrl) throw new Error("Invoice changed during verification");
+
 		if (ctx.canPrint) {
 			try {
 				const pdf = await printTabToPdf(tabId);
+				if ((await browser.tabs.get(tabId)).url !== finalUrl) throw new Error("Invoice tab changed");
 				if (pdf.byteLength > MAX_DOCUMENT_BYTES) throw new Error("printed PDF too large");
 				await ingestDocument({
+					scope: ctx.scope,
+					version: ctx.version,
 					meta: {
 						source: ctx.source,
 						kind: "invoice",
@@ -172,14 +190,11 @@ async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContex
 					file: new Blob([pdf], { type: "application/pdf" }),
 					label: candidate.label,
 				});
-				return "uploaded";
+				return "queued";
 			} catch (err) {
 				console.warn("[ledgercatch] printToPDF failed, falling back to HTML snapshot:", err);
 			}
 		}
-		const [res] = await browser.scripting.executeScript({ target: { tabId }, func: grabHtml });
-		const grabbed = res?.result as ReturnType<typeof grabHtml> | undefined;
-		if (!grabbed) throw new Error("could not read invoice page");
 		const store = storeForUrl(grabbed.url);
 		const orderIdHints = [
 			...(candidate.externalOrderId ? [candidate.externalOrderId] : []),
@@ -187,8 +202,10 @@ async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContex
 		];
 		let documentQueued = false;
 		try {
-			const html = invoiceDocumentHtml(grabbed.html, Math.min(MAX_HTML_BYTES, MAX_DOCUMENT_BYTES));
+			const html = invoiceDocumentHtml(minimizeHtml(grabbed.html), Math.min(MAX_HTML_BYTES, MAX_DOCUMENT_BYTES));
 			await ingestDocument({
+				scope: ctx.scope,
+				version: ctx.version,
 				meta: {
 					source: ctx.source,
 					kind: "invoice",
@@ -203,18 +220,21 @@ async function captureHtmlInvoice(candidate: InvoiceCandidate, ctx: HandleContex
 		} catch (err) {
 			console.warn("[ledgercatch] HTML invoice document upload failed, sending snapshot only:", err);
 		}
-		const outcome = await ingestCapture({
-			source: ctx.source,
-			kind: "html_snapshot",
-			trigger: "manual",
-			pageType: "invoice",
-			pageUrl: grabbed.url,
-			pageTitle: grabbed.title,
-			orderIdHints,
-			payload: { type: "html", html: shrinkHtml(grabbed.html, MAX_HTML_BYTES) },
-		});
+		const outcome = await ingestCapture(
+			{
+				source: ctx.source,
+				kind: "html_snapshot",
+				trigger: "manual",
+				pageType: "invoice",
+				pageUrl: grabbed.url,
+				pageTitle: grabbed.title,
+				orderIdHints,
+				payload: { type: "html", html: shrinkHtml(grabbed.html, MAX_HTML_BYTES) },
+			},
+			{ scope: ctx.scope, version: ctx.version },
+		);
 		if (outcome.status === "invalid" && !documentQueued) throw new Error(outcome.error);
-		return documentQueued ? "uploaded" : "snapshot";
+		return documentQueued ? "queued" : "snapshot";
 	} finally {
 		await browser.tabs.remove(tabId).catch(() => {});
 	}
@@ -239,15 +259,22 @@ async function handleCandidate(
 	documentKind: DocumentKind,
 	expand: (found: InvoiceCandidate[]) => void,
 ): Promise<InvoiceJobItem["status"]> {
+	await requireActive(ctx.scope);
+	checkInvoiceOrigin(ctx.source, ctx.pageUrl, candidate.url);
 	if (candidate.format === "html") return captureHtmlInvoice(candidate, ctx);
 
 	let probe = await fetchInTab(tabId, candidate.url);
 	if (!probe.ok && probe.status === 0 && candidate.format !== "index") {
+		await requireActive(ctx.scope);
 		const fromWorker = await fetchInWorker(candidate.url);
 		if (fromWorker.ok) probe = fromWorker;
 	}
+	if (probe.ok) checkInvoiceOrigin(ctx.source, ctx.pageUrl, probe.finalUrl);
 	if (probe.ok && probe.kind === "binary") {
+		verifyPdfInvoice(base64ToBytes(probe.base64), probe.contentType, probe.finalUrl, candidate.externalOrderId);
 		await ingestDocument({
+			scope: ctx.scope,
+			version: ctx.version,
 			meta: {
 				source: ctx.source,
 				kind: documentKind,
@@ -258,7 +285,7 @@ async function handleCandidate(
 			file: new Blob([base64ToBytes(probe.base64)], { type: probe.contentType }),
 			label: candidate.label,
 		});
-		return "uploaded";
+		return "queued";
 	}
 	if (probe.ok && probe.kind === "html" && candidate.format === "index") {
 		const store = storeForUrl(candidate.url);
@@ -268,11 +295,17 @@ async function handleCandidate(
 			candidate.externalOrderId ? [candidate.externalOrderId] : [],
 		)
 			// Don't recurse into further indexes.
-			.filter((c) => c.format !== "index" && c.url !== candidate.url)
+			.filter(
+				(c) =>
+					c.format !== "index" &&
+					c.url !== candidate.url &&
+					(!candidate.externalOrderId || !c.externalOrderId || c.externalOrderId === candidate.externalOrderId) &&
+					storeForUrl(c.url)?.id === ctx.source,
+			)
 			.map((c) => ({ ...c, externalOrderId: c.externalOrderId ?? candidate.externalOrderId }));
 		if (nested.length === 0) throw new Error("invoice list contained no invoice links");
 		expand(nested);
-		return "uploaded";
+		return "expanded";
 	}
 	if (candidate.format === "pdf") throw new Error(probe.ok ? "Expected a PDF, received HTML" : probe.error);
 	// HTML page, or the in-tab fetch failed (cross-origin etc.): open it in a tab.
@@ -285,16 +318,25 @@ export async function runInvoiceJob(
 	pageUrl: string,
 	candidates: InvoiceCandidate[],
 ): Promise<string> {
+	const settings = await getSettings();
+	const scope = destination(settings);
+	await requireActive(scope);
+	const version = await generation(scope);
 	const jobId = crypto.randomUUID();
 	const queue = candidates.slice(0, MAX_INVOICES_PER_JOB);
-	await setState("invoiceJob", {
-		id: jobId,
-		tabId,
-		startedAt: Date.now(),
-		items: queue.map((c) => ({ url: c.url, label: c.label, status: "pending" })),
-	});
-	const settings = await getSettings();
+	await setState(
+		"invoiceJob",
+		{
+			id: jobId,
+			tabId,
+			startedAt: Date.now(),
+			items: queue.map((c) => ({ url: evidenceUrl(c.url), label: c.label, status: "pending" })),
+		},
+		scope,
+	);
 	const ctx: HandleContext = {
+		scope,
+		version,
 		source,
 		pageUrl,
 		canPrint: settings.printInvoicesToPdf && (await hasDebuggerPermission()),
@@ -305,6 +347,7 @@ export async function runInvoiceJob(
 
 	void (async () => {
 		for (let i = 0; i < queue.length; i++) {
+			if (destination(await getSettings()) !== scope || (await generation(scope)) !== version) break;
 			const candidate = queue[i];
 			if (!candidate) continue;
 			await setItem(jobId, i, { status: "working" });
@@ -316,7 +359,10 @@ export async function runInvoiceJob(
 					queue.push(...extra);
 					void updateJob(jobId, (job) => ({
 						...job,
-						items: [...job.items, ...extra.map((c) => ({ url: c.url, label: c.label, status: "pending" as const }))],
+						items: [
+							...job.items,
+							...extra.map((c) => ({ url: evidenceUrl(c.url), label: c.label, status: "pending" as const })),
+						],
 					}));
 				});
 				await setItem(jobId, i, {
@@ -345,21 +391,24 @@ async function saveVisitedInvoice(tabId: number, url: string): Promise<void> {
 	const number = mouserPdfInvoiceNumber(url);
 	if (!number) return;
 	const settings = await getSettings();
-	if (!isConfigured(settings) || !settings.passiveCapture || !settings.stores.mouser) return;
-	const externalOrderId = await orderForMouserInvoice(number);
+	if (settings.paused || !isConfigured(settings) || !settings.passiveCapture || !settings.stores.mouser) return;
+	const scope = destination(settings);
+	const externalOrderId = await orderForMouserInvoice(number, scope);
 	const candidate: InvoiceCandidate = { url, format: "pdf", label: "Mouser invoice", externalOrderId };
 	let probe = await fetchInTab(tabId, url);
 	if (!probe.ok && probe.status === 0) probe = await fetchInWorker(url);
 	if (!probe.ok) throw new Error(probe.error);
+	if (mouserPdfInvoiceNumber(probe.finalUrl) !== number) throw new Error("Unexpected invoice redirect");
 	if (probe.kind !== "binary" || !probe.contentType.includes("application/pdf"))
 		throw new Error("Expected a PDF invoice response");
 	const bytes = base64ToBytes(probe.base64);
 	if (new TextDecoder().decode(bytes.subarray(0, 5)) !== "%PDF-") throw new Error("Invalid PDF invoice response");
 	const hash = await sha256Hex(`mouser-pdf:${url}:${probe.base64}`);
 	const now = Date.now();
-	const hashes = await getState("recentHashes");
+	const hashes = await getState("recentHashes", scope);
 	if (isRecentDuplicate(hashes, hash, now)) return;
 	await ingestDocument({
+		scope,
 		meta: {
 			source: "mouser",
 			kind: "invoice",
@@ -371,6 +420,6 @@ async function saveVisitedInvoice(tabId: number, url: string): Promise<void> {
 		label: candidate.label,
 	});
 	await serialized(async () => {
-		await setState("recentHashes", rememberHash(await getState("recentHashes"), hash, now));
+		await setState("recentHashes", rememberHash(await getState("recentHashes", scope), hash, now), scope);
 	});
 }

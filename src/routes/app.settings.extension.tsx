@@ -32,11 +32,14 @@ import {
 	SecretBox,
 	SettingsNav,
 } from "#/components/settings/ui";
-import { ledgerKeys } from "#/features/ledger/hooks";
-import { listCaptures } from "#/features/ledger/ledger.functions";
+import {
+	extensionActivity,
+	retryCause,
+} from "#/features/ingress/enrichment/activity.functions";
 import { createApiKey } from "#/integrations/api-platform/api-keys.functions";
 import { EXTENSION_PERMISSIONS } from "#/integrations/api-platform/permissions";
 import { cn } from "#/lib/utils";
+import { storeIdSchema } from "#/shared/capture";
 
 export const Route = createFileRoute("/app/settings/extension")({
 	component: ExtensionPage,
@@ -133,15 +136,30 @@ function ExtensionPage() {
 	const [secret, setSecret] = useState<string | null>(null);
 	useEffect(() => setOrigin(window.location.origin), []);
 
+	const [installation, setInstallation] = useState("");
 	const captures = useQuery({
-		queryKey: ledgerKeys.captures({ limit: 10, purpose: "extension-check" }),
-		queryFn: () => listCaptures({ data: { limit: 10 } }),
+		queryKey: ["extension-activity", installation],
+		queryFn: () =>
+			extensionActivity({ data: { installation: installation || undefined } }),
 		refetchInterval: 10_000,
 	});
-	const recent = captures.data?.captures ?? [];
+	const recent = captures.data?.recent ?? [];
+	const retry = useMutation({
+		mutationFn: ({ source, action }: { source: string; action: string }) =>
+			retryCause({ data: { source: storeIdSchema.parse(source), action } }),
+		onSuccess: async (n) => {
+			toast.success(
+				`${n} details queued. Allow this store in extension options.`,
+			);
+			await client.invalidateQueries({ queryKey: ["extension-activity"] });
+		},
+		onError: (error) => toast.error(errorText(error)),
+	});
 	const last = recent[0];
 	const live =
-		last && Date.now() - new Date(last.receivedAt).getTime() < 15 * 60_000;
+		installation &&
+		last &&
+		Date.now() - new Date(last.receivedAt).getTime() < 15 * 60_000;
 
 	const createKey = useMutation({
 		mutationFn: () =>
@@ -293,10 +311,15 @@ function ExtensionPage() {
 								should read <strong>Connected</strong>.
 							</p>
 						</Step>
-						<Step n={5} title="Browse your orders" done={Boolean(last)}>
+						<Step
+							n={5}
+							title="Browse your orders"
+							done={Boolean(last && installation)}
+						>
 							<p>
-								Open your order history on any supported store. New captures
-								appear on the right within seconds.
+								Reload the latest extension and verify the connection after
+								upgrading. Open your store orders. Select the installation ID
+								shown in Options to verify a receipt.
 							</p>
 						</Step>
 					</ol>
@@ -318,6 +341,19 @@ function ExtensionPage() {
 						}
 						bodyClassName="p-0"
 					>
+						<select
+							className="m-2 max-w-full rounded border bg-background p-1 text-xs"
+							aria-label="Browser installation"
+							value={installation}
+							onChange={(e) => setInstallation(e.target.value)}
+						>
+							<option value="">All installations</option>
+							{captures.data?.installations.map((x) => (
+								<option key={x.id} value={x.id}>
+									{x.id.slice(0, 8)} · {formatRelative(x.last)}
+								</option>
+							))}
+						</select>
 						{captures.isError ? (
 							<p className="p-3 text-xs text-red-600 dark:text-red-400">
 								{errorText(captures.error)}
@@ -343,6 +379,16 @@ function ExtensionPage() {
 												{capture.pageTitle || capture.pageUrl || capture.kind}
 											</span>
 											<span className="block truncate font-mono text-[10px] text-muted-foreground">
+												<a
+													className="underline"
+													href={`/app/captures?capture=${capture.canonicalId}`}
+												>
+													{capture.installation.slice(0, 8)} · v
+													{capture.version} · {capture.build}{" "}
+													{capture.recorder ? "· REC" : ""}
+												</a>
+											</span>
+											<span className="text-[10px]">
 												{capture.kind} · {capture.trigger}
 												{capture.ordersFound
 													? ` · ${capture.ordersFound} orders`
@@ -365,6 +411,63 @@ function ExtensionPage() {
 						)}
 					</Panel>
 
+					<Panel title="Store delivery & recovery">
+						<p className="mb-2 text-xs text-muted-foreground">
+							Uploads reflect the selected installation. Detail outcomes show
+							each order’s latest task across all browsers.
+						</p>
+						{STORES.map(({ source }) => {
+							const stats = captures.data?.volume.find(
+								(x) => x.source === source,
+							);
+							const detail = captures.data?.improvements.find(
+								(x) => x.source === source,
+							);
+							const failures = captures.data?.failures.filter(
+								(x) => x.source === source,
+							);
+							if (!stats && !detail) return null;
+							return (
+								<div key={source} className="border-t py-2 text-xs">
+									<StoreMark source={source} /> · Last accepted detail{" "}
+									{stats?.lastDetail ? formatRelative(stats.lastDetail) : "—"} ·{" "}
+									{stats
+										? `${Math.round(
+												(100 * Number(stats.duplicates)) / stats.total,
+											)}% duplicates`
+										: "No uploads"}
+									<p>
+										{detail?.improved ?? 0} orders improved ·{" "}
+										{detail?.fields ?? 0} fields filled · {detail?.pending ?? 0}{" "}
+										waiting{" "}
+										{["alibaba", "aliexpress", "digikey"].includes(source)
+											? "(allow background tabs)"
+											: ""}
+									</p>
+									{failures?.map((f) => (
+										<div
+											key={f.action}
+											className="mt-1 flex items-center justify-between gap-2"
+										>
+											<a
+												className="underline"
+												href={`/app/orders/${f.orderId}`}
+											>
+												{f.action} · view example
+											</a>
+											<Button
+												size="xs"
+												disabled={retry.isPending}
+												onClick={() => retry.mutate(f)}
+											>
+												Retry {f.n}
+											</Button>
+										</div>
+									))}
+								</div>
+							);
+						})}
+					</Panel>
 					<Panel title="What gets captured">
 						<div className="space-y-3 text-xs">
 							<ul className="divide-y divide-border">
@@ -414,9 +517,8 @@ function ExtensionPage() {
 								<div>
 									<dt className="font-semibold">Recorder mode</dt>
 									<dd className="text-muted-foreground">
-										Options → Passive capture. Sends every JSON response and
-										page on supported stores — use briefly to collect fixtures
-										when a parser misses something, then switch it off.
+										Options → Passive capture. Expands collection for ten
+										minutes on enabled stores. Keep it off during ordinary use.
 									</dd>
 								</div>
 							</dl>

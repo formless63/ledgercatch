@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "wxt";
@@ -17,6 +19,20 @@ const appName = process.env.EXT_APP_NAME?.trim() || DEFAULT_APP_NAME;
  */
 const withDebugger = debuggerPermissionEnabled(process.env.EXT_DEBUGGER_PERMISSION);
 
+const hash = createHash("sha256").update(String(withDebugger)).update(appName);
+for (const path of [
+	...readdirSync(resolve(__dirname, "src"), { recursive: true })
+		.map(String)
+		.filter((x) => /\.(ts|tsx|css|html)$/.test(x))
+		.sort()
+		.map((x) => "src/" + x),
+	"../src/shared/capture.ts",
+	"bun.lock",
+	"wxt.config.ts",
+])
+	hash.update(path).update(readFileSync(resolve(__dirname, path)));
+const buildFingerprint = hash.digest("hex").slice(0, 12);
+
 // https://wxt.dev/api/config.html
 export default defineConfig({
 	srcDir: "src",
@@ -30,6 +46,7 @@ export default defineConfig({
 	},
 	vite: () => ({
 		plugins: [tailwindcss()],
+		define: { __CAPTURE_BUILD__: JSON.stringify(buildFingerprint) },
 		resolve: { dedupe: ["zod", "react", "react-dom"] },
 		build: { chunkSizeWarningLimit: 1500 },
 	}),

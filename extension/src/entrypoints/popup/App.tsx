@@ -15,9 +15,9 @@ import {
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { browser } from "wxt/browser";
-import { appName } from "@/lib/app";
+import { appName, buildFingerprint, extensionVersion } from "@/lib/app";
 import { sendToBackground } from "@/lib/messaging";
-import { isConfigured } from "@/lib/settings";
+import { isConfigured, saveSettings, destination } from "@/lib/settings";
 import type { ConnectionState, HistoryEntry, HistoryStatus } from "@/lib/state";
 import { STORE_LABELS } from "@/lib/stores";
 import { errorMessage, localDay } from "@/lib/util";
@@ -73,6 +73,14 @@ export function App() {
 	const [flash, setFlash] = useState<Flash>(null);
 
 	const configured = settings ? isConfigured(settings) : false;
+	const scope = settings ? destination(settings) : "";
+	const rateLimit = useStoredState("rateLimit");
+	const [inspect, setInspect] = useState("");
+	useEffect(() => {
+		setInspect("");
+		setNote("");
+		setFlash(null);
+	}, [scope]);
 
 	useEffect(() => {
 		inspectActiveTab()
@@ -81,17 +89,25 @@ export function App() {
 	}, []);
 
 	useEffect(() => {
-		if (!tab?.store || tab.orderIds.length === 0 || !configured) return;
+		setLookup(null);
+		let current = true;
+		if (!tab?.store || !tab.orderIds.length || !configured || settings?.paused) return;
 		setLookupError(null);
 		sendToBackground("orders/lookup", { source: tab.source, externalOrderIds: tab.orderIds.slice(0, 200) })
-			.then(setLookup)
+			.then((data) => {
+				if (current) setLookup(data);
+			})
 			.catch((err: unknown) => setLookupError(errorMessage(err)));
-	}, [tab, configured]);
+		return () => {
+			current = false;
+		};
+	}, [tab, configured, scope, settings?.paused]);
 
 	useEffect(() => {
-		if (!configured) return;
+		if (!configured || settings?.paused) return;
+		void sendToBackground("outbox/refresh", null).catch(() => null);
 		sendToBackground("enrichment/refresh", null).catch(() => null);
-	}, [configured]);
+	}, [configured, scope, settings?.paused]);
 
 	const run = useCallback(async (key: string, fn: () => Promise<Flash>) => {
 		setBusy(key);
@@ -173,6 +189,40 @@ export function App() {
 					</Button>
 				</div>
 			</header>
+			{settings && configured && (
+				<div className="space-y-1 text-[11px] text-muted">
+					<div className="flex items-center justify-between gap-2">
+						<span className="truncate" title={settings.serverUrl}>
+							{settings.serverUrl} · {settings.account.slice(0, 8)}
+						</span>
+						<Button
+							onClick={() =>
+								void saveSettings({ paused: !settings.paused, recorderMode: false }).then(() =>
+									sendToBackground("settings/changed", null),
+								)
+							}
+						>
+							{settings.paused ? "Resume" : "Pause all"}
+						</Button>
+					</div>
+					<div>
+						{settings.paused ? (
+							"Paused"
+						) : settings.recorderMode ? (
+							<strong className="text-bad">REC • {Math.ceil((settings.recorderUntil - now) / 60000)} min left</strong>
+						) : settings.passiveCapture ? (
+							"Automatic"
+						) : (
+							"Manual"
+						)}{" "}
+						· {conn.state === "ok" ? "Contact " + timeAgo(conn.checkedAt, now) + " ago" : "No recent contact"} · v
+						{extensionVersion()} · {buildFingerprint}
+					</div>
+					{rateLimit > now && (
+						<div className="text-warn">Rate limited. Retry in {Math.ceil((rateLimit - now) / 1000)} seconds.</div>
+					)}
+				</div>
+			)}
 
 			{(!configured || conn.state === "auth_error" || paused) && settings && (
 				<div className="flex items-start gap-2 rounded-sm border border-warn/50 bg-warn/10 p-2 text-[12px]">
@@ -323,11 +373,7 @@ export function App() {
 											<span
 												className={cx(
 													"shrink-0 font-mono text-[10px] uppercase",
-													it.status === "error"
-														? "text-bad"
-														: it.status === "uploaded" || it.status === "snapshot"
-															? "text-ok"
-															: "text-muted",
+													it.status === "error" ? "text-bad" : it.status === "expanded" ? "text-ok" : "text-muted",
 												)}
 												title={it.message}
 											>
@@ -356,8 +402,13 @@ export function App() {
 				}
 			>
 				<div className="grid grid-cols-3 gap-1.5">
-					<Stat label="Pending" value={summary.pending} tone={summary.pending > 0 ? "accent" : undefined} />
-					<Stat label="Sent today" value={sentToday} tone={sentToday > 0 ? "ok" : undefined} />
+					<Stat
+						label="Unsent"
+						value={summary.pending + summary.failed - summary.unconfirmed}
+						tone={summary.pending > 0 ? "accent" : undefined}
+					/>
+					<Stat label="Unconfirmed" value={summary.unconfirmed} />
+					<Stat label="Accepted today" value={sentToday} tone={sentToday > 0 ? "ok" : undefined} />
 					<Stat label="Errors" value={errorCount} tone={errorCount > 0 ? "bad" : undefined} />
 				</div>
 			</Panel>
@@ -401,6 +452,12 @@ export function App() {
 				</Panel>
 			)}
 
+			{inspect && (
+				<Panel title="Local upload preview">
+					<Button onClick={() => setInspect("")}>Close</Button>
+					<pre className="max-h-44 overflow-auto whitespace-pre-wrap break-all text-[10px]">{inspect}</pre>
+				</Panel>
+			)}
 			<Panel title={`Recent (${history.length})`}>
 				{history.length === 0 ? (
 					<span className="text-[12px] text-muted">
@@ -409,7 +466,17 @@ export function App() {
 				) : (
 					<ul className="-mx-2.5 -my-2.5 max-h-56 overflow-y-auto">
 						{history.slice(0, 40).map((h) => (
-							<HistoryRow key={h.id} entry={h} now={now} />
+							<HistoryRow
+								key={h.id}
+								entry={h}
+								now={now}
+								server={settings?.serverUrl ?? ""}
+								onInspect={() =>
+									void sendToBackground("outbox/inspect", { id: h.id })
+										.then(setInspect)
+										.catch((e) => setInspect(errorMessage(e)))
+								}
+							/>
 						))}
 					</ul>
 				)}
@@ -419,6 +486,12 @@ export function App() {
 }
 
 const STATUS_TONE: Record<HistoryStatus, "ok" | "warn" | "bad" | "muted" | "accent"> = {
+	accepted: "ok",
+	parsed: "ok",
+	attached: "ok",
+	stored: "warn",
+	needs_review: "warn",
+	unconfirmed: "warn",
 	queued: "accent",
 	retrying: "warn",
 	sent: "ok",
@@ -427,7 +500,17 @@ const STATUS_TONE: Record<HistoryStatus, "ok" | "warn" | "bad" | "muted" | "acce
 	error: "bad",
 };
 
-function HistoryRow({ entry, now }: { entry: HistoryEntry; now: number }) {
+function HistoryRow({
+	entry,
+	now,
+	server,
+	onInspect,
+}: {
+	entry: HistoryEntry;
+	now: number;
+	server: string;
+	onInspect: () => void;
+}) {
 	return (
 		<li
 			className="flex items-start gap-2 border-b border-line px-2.5 py-1.5 last:border-b-0"
@@ -439,6 +522,54 @@ function HistoryRow({ entry, now }: { entry: HistoryEntry; now: number }) {
 			</span>
 			<div className="min-w-0 flex-1">
 				<div className="truncate text-[12px]">{entry.label}</div>
+				<div className="flex flex-wrap gap-2 text-[11px] text-accent">
+					{entry.duplicate && <span>Duplicate</span>}
+					{entry.orderIds?.map((id, i) => (
+						<button
+							key={id}
+							type="button"
+							onClick={() => void browser.tabs.create({ url: server + "/app/orders/" + id })}
+						>
+							Order {i + 1}
+						</button>
+					))}
+					{entry.canonicalId && (
+						<button
+							type="button"
+							onClick={() =>
+								void browser.tabs.create({
+									url:
+										server +
+										(entry.type === "document" ? "/api/documents/" : "/app/captures?capture=") +
+										entry.canonicalId,
+								})
+							}
+						>
+							{entry.type === "document" ? "Open receipt" : "Inspect capture"}
+						</button>
+					)}
+					{(entry.status === "error" || entry.status === "unconfirmed") && entry.label.includes("background fetch") ? (
+						<button type="button" onClick={() => void browser.tabs.create({ url: server + "/app/settings/extension" })}>
+							Retry details
+						</button>
+					) : (
+						(entry.status === "error" || entry.status === "unconfirmed") && (
+							<>
+								<button type="button" onClick={onInspect}>
+									Inspect
+								</button>
+								<button type="button" onClick={() => void sendToBackground("outbox/retry", { id: entry.id })}>
+									Retry
+								</button>
+							</>
+						)
+					)}
+					{entry.status === "skipped" && entry.label.includes("background fetch") && (
+						<button type="button" onClick={() => void browser.tabs.create({ url: entry.url })}>
+							Open store
+						</button>
+					)}
+				</div>
 				{entry.message ? (
 					<div className={cx("truncate text-[11px]", entry.status === "error" ? "text-bad" : "text-muted")}>
 						{entry.message}

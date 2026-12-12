@@ -58,10 +58,14 @@ function randomToken(): string {
 async function run(ctx: ContentScriptContext, store: StoreDefinition): Promise<void> {
 	const token = randomToken();
 	let settings: Settings = await getSettings();
-	const enabled = () => settings.passiveCapture && settings.stores[store.id];
-	const recorder = () => enabled() && settings.recorderMode;
+	const enabled = () =>
+		!settings.paused && Boolean(settings.account) && settings.passiveCapture && settings.stores[store.id];
+	const recorder = () => enabled() && settings.recorderMode && settings.recorderUntil > Date.now();
 
+	let expiry: ReturnType<typeof setTimeout> | undefined;
 	const postConfig = () => {
+		clearTimeout(expiry);
+		if (recorder()) expiry = setTimeout(postConfig, Math.max(1, settings.recorderUntil - Date.now()));
 		const msg: BridgeConfig = { ns: BRIDGE_NS, type: "config", token, enabled: enabled(), recorder: recorder() };
 		window.postMessage(msg, location.origin && location.origin !== "null" ? location.origin : "*");
 	};
@@ -142,6 +146,7 @@ async function run(ctx: ContentScriptContext, store: StoreDefinition): Promise<v
 		} catch {
 			return; // superseded by a newer navigation
 		}
+		if (!enabled() || (pageType === "unknown" && !recorder())) return;
 		if (ctx.isInvalid || location.href !== url || url === lastSnapshotUrl) return;
 		lastSnapshotUrl = url;
 		const html = shrinkHtml(serializeDocument(document), MAX_HTML_BYTES);

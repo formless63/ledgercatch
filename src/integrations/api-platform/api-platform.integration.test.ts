@@ -149,6 +149,10 @@ describe("API Platform machine authentication and extension routes", () => {
 		);
 		expect(response.status).toBe(200);
 		expect(await response.json()).toMatchObject({
+			account: expect.stringMatching(/^[a-f0-9]{64}$/),
+			capabilities: { capturesWrite: true, ordersRead: false },
+			lastAccepted: null,
+			receipts: [],
 			user: { name: "API User A", email: `${userAId}@example.test` },
 		});
 	});

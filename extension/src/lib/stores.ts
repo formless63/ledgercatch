@@ -165,7 +165,7 @@ const ALIEXPRESS: StoreDefinition = {
 	},
 	invoiceLinks: [
 		{ href: /\.pdf(\?|#|$)/i, format: "pdf" },
-		{ href: /invoice/i, format: "unknown" },
+		{ href: /\/invoices?(?:[.\/?_-]|$)/i, format: "unknown" },
 	],
 };
 
@@ -203,7 +203,7 @@ const ALIBABA: StoreDefinition = {
 	},
 	invoiceLinks: [
 		{ href: /\.pdf(\?|#|$)/i, format: "pdf" },
-		{ href: /invoice/i, format: "unknown" },
+		{ href: /\/invoices?(?:[.\/?_-]|$)/i, format: "unknown" },
 	],
 };
 
@@ -234,7 +234,7 @@ const EBAY: StoreDefinition = {
 	},
 	invoiceLinks: [
 		{ href: /\.pdf(\?|#|$)/i, format: "pdf" },
-		{ href: /invoice/i, format: "unknown" },
+		{ href: /\/invoices?(?:[.\/?_-]|$)/i, format: "unknown" },
 	],
 	// The order-details page is the receipt.
 	detailIsReceipt: true,
@@ -245,7 +245,7 @@ const DIGIKEY: StoreDefinition = {
 	label: "DigiKey",
 	domains: ["digikey.com", "digikey.ca", "digikey.co.uk", "digikey.de"],
 	pageTypes: [
-		{ type: "invoice", test: /invoice|\/viewpdf/i },
+		{ type: "invoice", test: /\/(?:invoices?|viewpdf)(?:[.\/?_-]|$)/i },
 		{
 			type: "order_confirmation",
 			test: /\/(ordering\/)?[\w\-/]*(order-?confirmation|ordercomplete|order-complete|checkout\/(confirmation|complete|success))/i,
@@ -265,7 +265,7 @@ const DIGIKEY: StoreDefinition = {
 	},
 	invoiceLinks: [
 		{ href: /\.pdf(\?|#|$)/i, format: "pdf" },
-		{ href: /invoice|viewpdf/i, format: "unknown" },
+		{ href: /\/(?:invoices?|viewpdf)(?:[.\/?_-]|$)/i, format: "unknown" },
 	],
 };
 
@@ -274,7 +274,7 @@ const MOUSER: StoreDefinition = {
 	label: "Mouser",
 	domains: ["mouser.com", "mouser.ca", "mouser.co.uk", "mouser.de"],
 	pageTypes: [
-		{ type: "invoice", test: /invoice/i },
+		{ type: "invoice", test: /\/invoices?(?:[.\/?_-]|$)/i },
 		{ type: "order_confirmation", test: /\/(cart|checkout|order)[\w\-/]*(confirmation|complete|thank-?you)/i },
 		{ type: "order_detail", test: /\/orderhistory\/orderdetail|\/order-?detail/i },
 		{ type: "order_list", test: /\/orderhistory\/ordersview|\/orderhistory\/?(\?|$)/i },
@@ -297,7 +297,7 @@ const MOUSER: StoreDefinition = {
 	invoiceLinks: [
 		{ href: /\/account\/invoices\/detail\/\d+\/pdf(?:[?#]|$)/i, format: "pdf" },
 		{ href: /\.pdf(\?|#|$)/i, format: "pdf" },
-		{ href: /invoice/i, format: "unknown" },
+		{ href: /\/invoices?(?:[.\/?_-]|$)/i, format: "unknown" },
 	],
 	invoiceLinkIds: /lnkInvoice$/i,
 };
@@ -362,7 +362,9 @@ export function classifyUrl(url: string): PageClassification {
 	const store = storeForUrl(url);
 	if (!store) return { source: "generic", store: null, pageType: "unknown" };
 	const parsed = new URL(url);
-	const key = urlKey(parsed);
+	const key = /^(?:\/(?:search|products?|catalog|s|sch))([/.]|$)/i.test(parsed.pathname)
+		? parsed.hostname + parsed.pathname
+		: urlKey(parsed);
 	const rule = store.pageTypes.find((r) => r.test.test(key));
 	return { source: store.id, store, pageType: rule?.type ?? "unknown" };
 }

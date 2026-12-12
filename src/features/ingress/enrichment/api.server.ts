@@ -10,12 +10,14 @@ import {
 	count,
 	eq,
 	gte,
-	inArray,
+	isNotNull,
+	isNull,
 	lt,
 	notInArray,
 	sql,
 } from "drizzle-orm";
 import { db } from "#/db";
+import { captures } from "#/features/ledger/schema";
 import type { ApiPermissionRequirement } from "#/integrations/api-platform/permissions";
 import { requireApiKey } from "#/integrations/api-platform/principal.server";
 import {
@@ -30,6 +32,7 @@ import {
 	storeIdSchema,
 } from "#/shared/capture";
 import { enrichmentTasks } from "../schema";
+import { gapsForOwner, settleDetailReceiptsForOwner } from "./receipts.server";
 import { MAX_ENRICHMENT_ATTEMPTS } from "./urls";
 
 const PERMISSIONS: ApiPermissionRequirement = {
@@ -77,7 +80,30 @@ function parseSkipSources(url: URL): string[] {
 /** Claimed tasks the extension never reported: retry, or give up after max attempts. */
 async function releaseStaleClaims(ownerId: string) {
 	const cutoff = new Date(Date.now() - STALE_CLAIM_MS);
+	const accepted = await db
+		.select({ id: captures.id })
+		.from(enrichmentTasks)
+		.innerJoin(
+			captures,
+			and(
+				eq(captures.id, enrichmentTasks.captureId),
+				eq(captures.ownerId, ownerId),
+			),
+		)
+		.where(
+			and(
+				eq(enrichmentTasks.ownerId, ownerId),
+				eq(enrichmentTasks.status, "claimed"),
+				isNotNull(enrichmentTasks.captureId),
+				notInArray(captures.status, ["pending"]),
+			),
+		);
+	for (const row of accepted)
+		await db.transaction((tx) =>
+			settleDetailReceiptsForOwner(tx, ownerId, row.id),
+		);
 	const stale = and(
+		isNull(enrichmentTasks.captureId),
 		eq(enrichmentTasks.ownerId, ownerId),
 		eq(enrichmentTasks.kind, "extension_fetch"),
 		eq(enrichmentTasks.status, "claimed"),
@@ -97,7 +123,10 @@ async function releaseStaleClaims(ownerId: string) {
 		.where(and(stale, lt(enrichmentTasks.attempts, MAX_ENRICHMENT_ATTEMPTS)));
 }
 
-async function countPending(ownerId: string): Promise<number> {
+async function countPending(
+	ownerId: string,
+	skipSources: string[],
+): Promise<number> {
 	const [row] = await db
 		.select({ n: count() })
 		.from(enrichmentTasks)
@@ -106,6 +135,10 @@ async function countPending(ownerId: string): Promise<number> {
 				eq(enrichmentTasks.ownerId, ownerId),
 				eq(enrichmentTasks.kind, "extension_fetch"),
 				eq(enrichmentTasks.status, "pending"),
+				lt(enrichmentTasks.attempts, MAX_ENRICHMENT_ATTEMPTS),
+				skipSources.length
+					? notInArray(enrichmentTasks.source, skipSources)
+					: undefined,
 			),
 		);
 	return row?.n ?? 0;
@@ -124,6 +157,7 @@ export async function claimEnrichmentTasks(
 					const rows = await tx
 						.select({
 							id: enrichmentTasks.id,
+							orderId: enrichmentTasks.orderId,
 							source: enrichmentTasks.source,
 							externalOrderId: enrichmentTasks.externalOrderId,
 							url: enrichmentTasks.url,
@@ -144,20 +178,30 @@ export async function claimEnrichmentTasks(
 						.limit(limit)
 						.for("update", { skipLocked: true });
 					if (rows.length === 0) return [];
-					await tx
-						.update(enrichmentTasks)
-						.set({
-							status: "claimed",
-							claimedAt: new Date(),
-							attempts: sql`${enrichmentTasks.attempts} + 1`,
-						})
-						.where(
-							inArray(
-								enrichmentTasks.id,
-								rows.map((r) => r.id),
-							),
-						);
-					return rows;
+					const out = [];
+					for (const row of rows) {
+						const lease = crypto.randomUUID();
+						const missingBefore = await gapsForOwner(tx, ownerId, row.orderId);
+						await tx
+							.update(enrichmentTasks)
+							.set({
+								status: "claimed",
+								lease,
+								missingBefore,
+								fieldsFilled: null,
+								captureId: null,
+								claimedAt: new Date(),
+								attempts: sql`${enrichmentTasks.attempts} + 1`,
+							})
+							.where(
+								and(
+									eq(enrichmentTasks.id, row.id),
+									eq(enrichmentTasks.ownerId, ownerId),
+								),
+							);
+						out.push({ ...row, lease });
+					}
+					return out;
 				});
 	const tasks = claimed.flatMap((row) => {
 		const source = storeIdSchema.safeParse(row.source);
@@ -165,6 +209,7 @@ export async function claimEnrichmentTasks(
 			? [
 					{
 						id: row.id,
+						lease: row.lease,
 						source: source.data,
 						externalOrderId: row.externalOrderId,
 						url: row.url,
@@ -174,42 +219,50 @@ export async function claimEnrichmentTasks(
 	});
 	return enrichmentNextResponseSchema.parse({
 		tasks,
-		pending: await countPending(ownerId),
+		pending: await countPending(ownerId, skipSources),
 	});
 }
 
 export async function recordEnrichmentResult(
 	ownerId: string,
 	taskId: string,
-	body: {
-		status: "done" | "failed" | "skipped";
-		captureId?: string;
-		error?: string;
-	},
+	body: import("#/shared/capture").EnrichmentResultRequest,
 ) {
-	const note =
-		body.status === "done"
-			? body.captureId
-				? null
-				: (body.error ?? null)
-			: (body.error ?? body.status);
+	if (body.status === "done")
+		throw new ApiHttpError(
+			409,
+			"bad_request",
+			"Completion requires a leased capture and a matching parse. Update your extension.",
+		);
 	const [row] = await db
 		.update(enrichmentTasks)
 		.set({
-			status: body.status,
-			lastError: note ? note.slice(0, 2000) : null,
-			finishedAt: new Date(),
+			status: body.defer ? "pending" : body.status,
+			attempts: body.defer
+				? sql`greatest(0,${enrichmentTasks.attempts}-1)`
+				: undefined,
+			lastError: body.error ?? body.status,
+			claimedAt: null,
+			lease: null,
+			finishedAt: body.defer ? null : new Date(),
 		})
 		.where(
 			and(
-				eq(enrichmentTasks.id, taskId),
 				eq(enrichmentTasks.ownerId, ownerId),
 				eq(enrichmentTasks.kind, "extension_fetch"),
-				inArray(enrichmentTasks.status, ["claimed", "pending"]),
+				eq(enrichmentTasks.id, taskId),
+				eq(enrichmentTasks.status, "claimed"),
+				eq(enrichmentTasks.lease, body.lease),
+				gte(enrichmentTasks.claimedAt, new Date(Date.now() - STALE_CLAIM_MS)),
+				isNull(enrichmentTasks.captureId),
 			),
 		)
-		.returning({ id: enrichmentTasks.id, status: enrichmentTasks.status });
-	if (row) return enrichmentResultResponseSchema.parse(row);
+		.returning({ id: enrichmentTasks.id });
+	if (row)
+		return enrichmentResultResponseSchema.parse({
+			...row,
+			status: body.status,
+		});
 	const [existing] = await db
 		.select({ id: enrichmentTasks.id, status: enrichmentTasks.status })
 		.from(enrichmentTasks)
@@ -234,6 +287,12 @@ export async function nextEnrichmentApi(request: Request) {
 		const principal = await requireApiKey(request, PERMISSIONS);
 		const url = new URL(request.url);
 		const limit = parseLimit(url);
+		if (limit > 0 && url.searchParams.get("protocol") !== "2")
+			throw new ApiHttpError(
+				409,
+				"bad_request",
+				"Update the extension to claim detail requests.",
+			);
 		return Response.json(
 			await claimEnrichmentTasks(
 				principal.userId,

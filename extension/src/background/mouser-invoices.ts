@@ -1,11 +1,12 @@
+import { destination, getSettings } from "@/lib/settings";
 import { browser } from "wxt/browser";
 import { mouserInvoiceOrders } from "@/lib/mouser-invoices";
 import { serialized } from "./history";
 
-const KEY = "mouserInvoiceOrders";
 const MAX_ENTRIES = 2000;
 
-export async function rememberMouserInvoiceOrders(body: unknown): Promise<void> {
+export async function rememberMouserInvoiceOrders(body: unknown, scope?: string): Promise<void> {
+	const KEY = "mouserInvoiceOrders:" + (scope ?? destination(await getSettings()));
 	const found = mouserInvoiceOrders(body);
 	if (!Object.keys(found).length) return;
 	await serialized(async () => {
@@ -16,11 +17,12 @@ export async function rememberMouserInvoiceOrders(body: unknown): Promise<void> 
 	});
 }
 
-export async function orderForMouserInvoice(number: string): Promise<string | undefined> {
+export async function orderForMouserInvoice(number: string, scope?: string): Promise<string | undefined> {
+	const KEY = "mouserInvoiceOrders:" + (scope ?? destination(await getSettings()));
 	const map = (await browser.storage.local.get(KEY))[KEY] as Record<string, string> | undefined;
 	return map?.[number];
 }
 
 export async function clearMouserInvoiceOrders(): Promise<void> {
-	await browser.storage.local.remove(KEY);
+	await browser.storage.local.remove("mouserInvoiceOrders:" + destination(await getSettings()));
 }

@@ -43,14 +43,20 @@ export async function ingestCapture(
 	const { payload } = envelope;
 
 	const existing = await db
-		.select({ id: captures.id, ownerId: captures.ownerId })
+		.select({ id: captures.id, hash: captures.contentHash })
 		.from(captures)
-		.where(eq(captures.id, envelope.captureId))
+		.where(
+			and(eq(captures.ownerId, ownerId), eq(captures.id, envelope.captureId)),
+		)
 		.limit(1);
 	if (existing[0]) {
-		if (existing[0].ownerId !== ownerId)
-			throw new Error("Capture id already used by another account");
-		return { captureId: envelope.captureId, status: "duplicate" };
+		if (existing[0].hash !== contentHash)
+			throw new Error("Capture id already used for different content");
+		return {
+			captureId: envelope.captureId,
+			canonicalId: existing[0].id,
+			status: "duplicate",
+		};
 	}
 	const sameContent = await db
 		.select({ id: captures.id })
@@ -60,7 +66,11 @@ export async function ingestCapture(
 		)
 		.limit(1);
 	if (sameContent[0])
-		return { captureId: envelope.captureId, status: "duplicate" };
+		return {
+			captureId: envelope.captureId,
+			canonicalId: sameContent[0].id,
+			status: "duplicate",
+		};
 
 	const screenshotDocumentId =
 		payload.type === "text" && payload.screenshotDataUrl
@@ -109,7 +119,23 @@ export async function ingestCapture(
 		return true;
 	});
 
+	const canonicalId = inserted
+		? envelope.captureId
+		: (
+				await db
+					.select({ id: captures.id })
+					.from(captures)
+					.where(
+						and(
+							eq(captures.ownerId, ownerId),
+							eq(captures.contentHash, contentHash),
+						),
+					)
+					.limit(1)
+			)[0]?.id;
+	if (!canonicalId) throw new Error("Capture identity conflict");
 	return {
+		canonicalId,
 		captureId: envelope.captureId,
 		status: inserted ? "accepted" : "duplicate",
 	};

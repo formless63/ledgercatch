@@ -9,13 +9,17 @@ import {
 	type ExtensionStatus,
 	type OrderLookupResponse,
 	captureResponseSchema,
+	documentUploadResponseSchema,
+	enrichmentResultResponseSchema,
 	extensionStatusSchema,
 	orderLookupRequestSchema,
 	orderLookupResponseSchema,
 } from "@app/shared/capture";
-import type { Settings } from "@/lib/settings";
+import { destination, type Settings } from "@/lib/settings";
 import { errorMessage, normalizeServerUrl } from "@/lib/util";
 
+import { getState, setState } from "@/lib/state";
+import { parseRetryAfter } from "@/lib/outbox-policy";
 const REQUEST_TIMEOUT_MS = 60_000;
 
 export class HttpError extends Error {
@@ -39,7 +43,11 @@ export class NetworkError extends Error {
 
 async function request(settings: Settings, path: string, init: RequestInit): Promise<Response> {
 	if (!settings.serverUrl || !settings.apiKey) throw new HttpError(0, "Server URL or API key not configured");
-	if (!normalizeServerUrl(settings.serverUrl)) throw new HttpError(0, "Use HTTPS for a remote server; HTTP is allowed only on loopback");
+	if (!normalizeServerUrl(settings.serverUrl))
+		throw new HttpError(0, "Use HTTPS for a remote server; HTTP is allowed only on loopback");
+	const scope = destination(settings);
+	if (scope && (await getState("rateLimit", scope)) > Date.now())
+		throw new HttpError(429, "Waiting for server rate limit");
 	const headers = new Headers(init.headers);
 	headers.set("X-API-Key", settings.apiKey);
 	headers.set("Accept", "application/json");
@@ -51,19 +59,22 @@ async function request(settings: Settings, path: string, init: RequestInit): Pro
 			credentials: "omit",
 			redirect: "error",
 			cache: "no-store",
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: init.signal
+				? AbortSignal.any([init.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+				: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
 	} catch (err) {
 		throw new NetworkError(errorMessage(err));
 	}
 	if (!res.ok) {
-		let detail = "";
-		try {
-			detail = (await res.text()).slice(0, 300);
-		} catch {
-			/* ignore */
-		}
-		throw new HttpError(res.status, `HTTP ${res.status}${detail ? `: ${detail}` : ""}`, res.headers.get("retry-after"));
+		const retry = res.headers.get("retry-after");
+		if (res.status === 429 && scope)
+			await setState("rateLimit", Date.now() + Math.max(1000, parseRetryAfter(retry, Date.now()) ?? 60000), scope);
+		throw new HttpError(
+			res.status,
+			`HTTP ${res.status} • ${res.status === 413 ? "Payload too large" : res.status === 422 ? "Invalid upload. Inspect and retry" : "Request rejected"}`,
+			retry,
+		);
 	}
 	return res;
 }
@@ -76,29 +87,39 @@ async function json(res: Response): Promise<unknown> {
 	}
 }
 
-export async function getStatus(settings: Settings): Promise<ExtensionStatus> {
-	const res = await request(settings, "/api/v1/extension/status", { method: "GET" });
+export async function getStatus(settings: Settings, ids: string[] = []): Promise<ExtensionStatus> {
+	const query = new URLSearchParams({ installation: settings.installation, receipts: ids.join(",") });
+	const res = await request(settings, "/api/v1/extension/status?" + query, { method: "GET" });
 	const parsed = extensionStatusSchema.safeParse(await json(res));
 	if (!parsed.success) throw new HttpError(res.status, "Unexpected status response (is this the right server?)");
 	return parsed.data;
 }
 
-export async function postCapture(settings: Settings, envelope: CaptureEnvelope): Promise<"accepted" | "duplicate"> {
+export async function postCapture(settings: Settings, envelope: CaptureEnvelope, signal?: AbortSignal) {
 	const res = await request(settings, "/api/v1/captures", {
 		method: "POST",
+		signal,
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(envelope),
 	});
-	const parsed = captureResponseSchema.safeParse(await json(res).catch(() => null));
-	// A 2xx without a well-formed body still means the server took it.
-	return parsed.success ? parsed.data.status : "accepted";
+	const receipt = captureResponseSchema.safeParse(await json(res));
+	if (
+		!receipt.success ||
+		receipt.data.captureId !== envelope.captureId ||
+		(receipt.data.status === "accepted" && receipt.data.canonicalId !== envelope.captureId)
+	)
+		throw new NetworkError("Unconfirmed capture receipt. Check server version or proxy.");
+	return receipt.data;
 }
-
-export async function postDocument(settings: Settings, meta: DocumentUploadMeta, file: Blob): Promise<void> {
+export async function postDocument(settings: Settings, meta: DocumentUploadMeta, file: Blob, signal?: AbortSignal) {
 	const form = new FormData();
 	form.set("meta", JSON.stringify(meta));
 	form.set("file", file, meta.fileName);
-	await request(settings, "/api/v1/documents", { method: "POST", body: form });
+	const res = await request(settings, "/api/v1/documents", { method: "POST", body: form, signal });
+	const receipt = documentUploadResponseSchema.safeParse(await json(res));
+	if (!receipt.success || !meta.requestId || receipt.data.requestId !== meta.requestId)
+		throw new NetworkError("Unconfirmed document receipt. Check server version or proxy.");
+	return receipt.data;
 }
 
 export async function lookupOrders(
@@ -122,7 +143,7 @@ export async function nextEnrichmentTasks(
 	limit: number,
 	skipSources: readonly string[] = [],
 ): Promise<EnrichmentNextResponse> {
-	const params = new URLSearchParams({ limit: String(Math.max(0, Math.floor(limit))) });
+	const params = new URLSearchParams({ protocol: "2", limit: String(Math.max(0, Math.floor(limit))) });
 	if (skipSources.length) params.set("skipSources", skipSources.join(","));
 	const res = await request(settings, `/api/v1/enrichment/next?${params}`, {
 		method: "GET",
@@ -138,9 +159,12 @@ export async function reportEnrichmentResult(
 	result: EnrichmentResultRequest,
 ): Promise<void> {
 	const body = enrichmentResultRequestSchema.parse(result);
-	await request(settings, `/api/v1/enrichment/${encodeURIComponent(taskId)}/result`, {
+	const response = await request(settings, `/api/v1/enrichment/${encodeURIComponent(taskId)}/result`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(body),
 	});
+	const receipt = enrichmentResultResponseSchema.safeParse(await json(response));
+	if (!receipt.success || receipt.data.id !== taskId || receipt.data.status !== result.status)
+		throw new NetworkError("Unconfirmed detail result");
 }

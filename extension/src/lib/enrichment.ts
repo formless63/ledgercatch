@@ -92,6 +92,7 @@ export type FetchVerdict =
 	| { kind: "ok" }
 	| { kind: "signed_out"; detail: string }
 	| { kind: "blocked"; detail: string }
+	| { kind: "missing"; detail: string }
 	| { kind: "http_error"; detail: string }
 	| { kind: "no_data"; detail: string; stage?: "rendered" };
 
@@ -124,7 +125,8 @@ export function classifyFetch(facts: FetchFacts, externalOrderId: string): Fetch
 	if (status === 401 || status === 403) return { kind: "signed_out", detail: `HTTP ${status}` };
 	if ((facts.redirected || status < 400) && LOGIN_URL.test(finalUrl))
 		return { kind: "signed_out", detail: "redirected to sign-in" };
-	if (status >= 400 && status < 500) return { kind: "signed_out", detail: `HTTP ${status}` };
+	if (status === 404 || status === 410) return { kind: "missing", detail: "missing: HTTP " + status };
+	if (status >= 400 && status < 500) return { kind: "http_error", detail: `HTTP ${status}` };
 	if (status >= 500 || status === 0) return { kind: "http_error", detail: `HTTP ${status}` };
 	if (CHALLENGE_PAGE.test(facts.html.slice(0, 20_000))) return { kind: "blocked", detail: "bot challenge page" };
 	if (!/html/i.test(facts.contentType))
@@ -173,7 +175,10 @@ export async function waitForRenderedOrder(
 		if (verdict.kind !== "no_data") return { facts, verdict };
 		const remaining = deadline - clock.now();
 		if (remaining <= 0 || reads >= maxReads)
-			return { facts, verdict: { kind: "no_data", detail: "no order data after rendering", stage: "rendered" } };
+			return {
+				facts,
+				verdict: { kind: "no_data", detail: "render timeout: no order data after rendering", stage: "rendered" },
+			};
 		await clock.wait(Math.min(TAB_READINESS_POLL_MS, remaining));
 	}
 }
@@ -186,7 +191,7 @@ export type TaskOutcome =
 	| { kind: "error"; message: string };
 
 /** What to report to POST /api/v1/enrichment/{id}/result. */
-export function resultFor(outcome: TaskOutcome): EnrichmentResultRequest {
+export function resultFor(outcome: TaskOutcome): Omit<EnrichmentResultRequest, "lease"> {
 	switch (outcome.kind) {
 		case "captured":
 			return { status: "done", captureId: outcome.captureId };
@@ -195,7 +200,7 @@ export function resultFor(outcome: TaskOutcome): EnrichmentResultRequest {
 				case "signed_out":
 					return { status: "skipped", error: `signed out (${outcome.verdict.detail})` };
 				case "blocked":
-					return { status: "skipped", error: outcome.verdict.detail };
+					return { status: "skipped", error: "blocked: " + outcome.verdict.detail };
 				default:
 					return { status: "failed", error: outcome.verdict.detail };
 			}

@@ -13,6 +13,7 @@ import {
 import { byteLength } from "@/lib/util";
 
 const task = {
+	lease: "55555555-2222-4333-8444-555555555555",
 	id: "11111111-2222-4333-8444-555555555555",
 	source: "aliexpress",
 	externalOrderId: "8299000000000001",
@@ -28,7 +29,7 @@ const facts = {
 beforeEach(async () => {
 	vi.restoreAllMocks();
 	await browser.storage.local.clear();
-	await browser.storage.local.set({ settings: { recorderMode: true } });
+	await browser.storage.local.set({ settings: { recorderMode: true, recorderUntil: Date.now() + 600000 } });
 });
 describe("local debug evidence", () => {
 	it("caps the entire escaped UTF-8 JSON record and marks truncation", () => {

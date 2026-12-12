@@ -15,6 +15,7 @@ vi.mock("@/background/ingest", () => ({
 }));
 vi.mock("@/background/flusher", () => ({ flushOutbox: vi.fn().mockResolvedValue(undefined) }));
 const task = {
+	lease: "55555555-2222-4333-8444-555555555555",
 	id: "11111111-2222-4333-8444-555555555555",
 	source: "aliexpress",
 	externalOrderId: "8299000000000001",
@@ -43,6 +44,9 @@ beforeEach(async () => {
 		settings: parseSettings({
 			serverUrl: "https://ledger.example.test",
 			apiKey: "test",
+			account: "a".repeat(64),
+			installation: "11111111-2222-4333-8444-555555555555",
+			backgroundStores: { aliexpress: true },
 			passiveCapture: true,
 			fetchDetailsInTabs: true,
 		}),
@@ -98,8 +102,12 @@ describe("rendered capture handoff", () => {
 			settings: parseSettings({
 				serverUrl: "https://ledger.example.test",
 				apiKey: "test",
+				account: "a".repeat(64),
+				installation: "11111111-2222-4333-8444-555555555555",
+				backgroundStores: { aliexpress: true },
 				fetchDetailsInTabs: true,
 				recorderMode: true,
+				recorderUntil: Date.now() + 600000,
 			}),
 			[ENRICHMENT_DIAGNOSTIC_KEY]: previous,
 		});
@@ -120,11 +128,9 @@ describe("rendered capture handoff", () => {
 		expect((await run).tabs).toBe(1);
 		expect(ingestCapture).toHaveBeenCalledWith(
 			expect.objectContaining({ trigger: "backfill", payload: { type: "html", html: ready } }),
+			expect.objectContaining({ detail: { lease: task.lease, id: task.id } }),
 		);
-		expect(reportEnrichmentResult).toHaveBeenCalledWith(expect.anything(), task.id, {
-			status: "done",
-			captureId: "capture-test",
-		});
+		expect(reportEnrichmentResult).not.toHaveBeenCalled();
 		expect(browser.tabs.remove).toHaveBeenCalledWith(99);
 	});
 	it("fails still-empty pages, stops remaining store tasks and never uploads diagnostics", async () => {
@@ -137,9 +143,13 @@ describe("rendered capture handoff", () => {
 			settings: parseSettings({
 				serverUrl: "https://ledger.example.test",
 				apiKey: "test",
+				account: "a".repeat(64),
+				installation: "11111111-2222-4333-8444-555555555555",
+				backgroundStores: { aliexpress: true },
 				passiveCapture: true,
 				fetchDetailsInTabs: true,
 				recorderMode: true,
+				recorderUntil: Date.now() + 600000,
 			}),
 		});
 		vi.spyOn(snapshotScripting, "executeScript").mockResolvedValue([
@@ -152,7 +162,8 @@ describe("rendered capture handoff", () => {
 		expect(ingestCapture).not.toHaveBeenCalled();
 		expect(reportEnrichmentResult).toHaveBeenCalledWith(expect.anything(), task.id, {
 			status: "failed",
-			error: "no order data after rendering",
+			error: "render timeout: no order data after rendering",
+			lease: task.lease,
 		});
 		expect(browser.tabs.create).toHaveBeenCalledTimes(1);
 		expect((await browser.storage.local.get(ENRICHMENT_DIAGNOSTIC_KEY))[ENRICHMENT_DIAGNOSTIC_KEY]).toBeTypeOf(
@@ -164,8 +175,12 @@ describe("rendered capture handoff", () => {
 			settings: parseSettings({
 				serverUrl: "https://ledger.example.test",
 				apiKey: "test",
+				account: "a".repeat(64),
+				installation: "11111111-2222-4333-8444-555555555555",
+				backgroundStores: { aliexpress: true },
 				fetchDetailsInTabs: true,
 				recorderMode: true,
+				recorderUntil: Date.now() + 600000,
 			}),
 		});
 		const originalSet = browser.storage.local.set.bind(browser.storage.local);
@@ -181,7 +196,8 @@ describe("rendered capture handoff", () => {
 		expect(ingestCapture).not.toHaveBeenCalled();
 		expect(reportEnrichmentResult).toHaveBeenCalledWith(expect.anything(), task.id, {
 			status: "failed",
-			error: "no order data after rendering",
+			error: "render timeout: no order data after rendering",
+			lease: task.lease,
 		});
 	});
 });

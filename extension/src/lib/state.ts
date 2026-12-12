@@ -1,3 +1,4 @@
+import { destination, getSettings } from "./settings";
 /**
  * Extension state kept in chrome.storage.local so every context (popup,
  * options, service worker) can read it and react via storage.onChanged.
@@ -12,9 +13,24 @@ export type ConnectionState =
 	| { state: "auth_error"; checkedAt: number; status: number; message: string }
 	| { state: "unreachable"; checkedAt: number; message: string };
 
-export type HistoryStatus = "queued" | "sent" | "duplicate" | "skipped" | "error" | "retrying";
+export type HistoryStatus =
+	| "accepted"
+	| "stored"
+	| "attached"
+	| "parsed"
+	| "needs_review"
+	| "unconfirmed"
+	| "queued"
+	| "sent"
+	| "duplicate"
+	| "skipped"
+	| "error"
+	| "retrying";
 
 export interface HistoryEntry {
+	canonicalId?: string;
+	orderIds?: string[];
+	duplicate?: boolean;
 	id: string;
 	at: number;
 	/** "capture" entries carry kind/pageType; "document" entries carry fileName. */
@@ -29,6 +45,9 @@ export interface HistoryEntry {
 }
 
 export interface OutboxSummary {
+	unconfirmed: number;
+	legacy: number;
+	held: number;
 	pending: number;
 	failed: number;
 	updatedAt: number;
@@ -42,7 +61,7 @@ export interface DailyStats {
 export interface InvoiceJobItem {
 	url: string;
 	label: string;
-	status: "pending" | "working" | "uploaded" | "snapshot" | "error";
+	status: "pending" | "working" | "queued" | "expanded" | "snapshot" | "error";
 	message?: string;
 }
 
@@ -74,6 +93,7 @@ export interface EnrichmentState {
 }
 
 export interface StateShape {
+	rateLimit: number;
 	connection: ConnectionState;
 	history: HistoryEntry[];
 	outboxSummary: OutboxSummary;
@@ -89,9 +109,10 @@ export interface StateShape {
 }
 
 export const STATE_DEFAULTS: StateShape = {
+	rateLimit: 0,
 	connection: { state: "unknown" },
 	history: [],
-	outboxSummary: { pending: 0, failed: 0, updatedAt: 0 },
+	outboxSummary: { pending: 0, unconfirmed: 0, legacy: 0, held: 0, failed: 0, updatedAt: 0 },
 	stats: { day: "", sent: 0 },
 	authPaused: null,
 	invoiceJob: null,
@@ -102,13 +123,16 @@ export const STATE_DEFAULTS: StateShape = {
 
 export type StateKey = keyof StateShape;
 
-export async function getState<K extends StateKey>(key: K): Promise<StateShape[K]> {
-	const got = await browser.storage.local.get(key);
-	return (got[key] as StateShape[K] | undefined) ?? STATE_DEFAULTS[key];
+export function stateKey(key: StateKey, scope: string) {
+	return `v2:${scope}:${key}`;
 }
-
-export async function setState<K extends StateKey>(key: K, value: StateShape[K]): Promise<void> {
-	await browser.storage.local.set({ [key]: value });
+export async function getState<K extends StateKey>(key: K, scope?: string): Promise<StateShape[K]> {
+	const name = stateKey(key, scope ?? destination(await getSettings()));
+	const got = await browser.storage.local.get(name);
+	return (got[name] as StateShape[K] | undefined) ?? STATE_DEFAULTS[key];
 }
-
+export async function setState<K extends StateKey>(key: K, value: StateShape[K], scope?: string) {
+	const name = stateKey(key, scope ?? destination(await getSettings()));
+	await browser.storage.local.set({ [name]: value });
+}
 export const HISTORY_LIMIT = 100;

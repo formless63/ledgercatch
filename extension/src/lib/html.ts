@@ -63,3 +63,30 @@ export function invoiceDocumentHtml(html: string, maxBytes: number): string {
 		.replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
 	return shrinkHtml(noScripts, maxBytes);
 }
+
+/** Keep order identifiers needed by parsers, drop search terms and session parameters. */
+export function evidenceUrl(raw: string): string {
+	try {
+		const url = new URL(raw);
+		url.username = url.password = url.hash = "";
+		for (const key of [...url.searchParams.keys()]) {
+			if (
+				!/^(?:(?:trade|sales)?order[-_]?(?:id|number|no)?|invoice[-_]?(?:id|number)|print)$/i.test(key) ||
+				!/^[a-z0-9._-]{1,120}$/i.test(url.searchParams.get(key) ?? "")
+			)
+				url.searchParams.delete(key);
+		}
+		return url.href;
+	} catch {
+		return "";
+	}
+}
+export function minimizeHtml(html: string) {
+	return html
+		.replace(/<(?:textarea|select)\b[^>]*>[\s\S]*?<\/(?:textarea|select)>/gi, "")
+		.replace(/<input\b[^>]*>/gi, "")
+		.replace(/\b(href|src|action)=(["'])([^"']*)\2/gi, (_, name, quote, value: string) => {
+			const clean = /^https?:/i.test(value) ? evidenceUrl(value.replaceAll("&amp;", "&")) : value.split(/[?#]/)[0];
+			return name + "=" + quote + clean + quote;
+		});
+}

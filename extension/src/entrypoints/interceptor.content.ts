@@ -77,7 +77,14 @@ function install(): void {
 		if (!config) return;
 		if (!config.enabled) return;
 		if (!item.matched && !config.recorder) return;
-		post({ ns: BRIDGE_NS, type: "json", token: config.token, requestUrl: item.requestUrl, matched: item.matched, body: item.body });
+		post({
+			ns: BRIDGE_NS,
+			type: "json",
+			token: config.token,
+			requestUrl: item.requestUrl,
+			matched: item.matched,
+			body: item.body,
+		});
 	};
 
 	const emit = (item: Captured) => {
@@ -93,9 +100,10 @@ function install(): void {
 
 	/** Decide before reading anything whether a URL is worth a look. */
 	const wants = (url: string): { matched: boolean } | null => {
+		if (config?.enabled === false) return null;
 		const matched = isOrderApiUrl(store, url);
 		if (matched) return { matched };
-		if (isIgnoredApiUrl(store, url)) return config?.enabled && config.recorder ? { matched } : null;
+		if (isIgnoredApiUrl(store, url)) return null;
 		// Stores with unknown endpoints: look at every JSON response and sniff it.
 		if (store.jsonSniff) return { matched };
 		if (config) return config.enabled && config.recorder ? { matched } : null;

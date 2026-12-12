@@ -17,3 +17,6 @@ export function extensionVersion(): string {
 		return "0.0.0";
 	}
 }
+
+declare const __CAPTURE_BUILD__: string;
+export const buildFingerprint = typeof __CAPTURE_BUILD__ === "string" ? __CAPTURE_BUILD__ : "000000000000";

@@ -153,11 +153,39 @@ export const enrichmentTasks = pgTable(
 		attempts: integer("attempts").notNull().default(0),
 		lastError: text("last_error"),
 		claimedAt: ts("claimed_at"),
+		lease: uuid("lease"),
+		captureId: uuid("capture_id"),
+		missingBefore: text("missing_before").array(),
+		fieldsFilled: text("fields_filled").array(),
 		createdAt: ts("created_at").defaultNow().notNull(),
 		finishedAt: ts("finished_at"),
 	},
 	(t) => [
 		uniqueIndex("enrichment_order_kind_idx").on(t.orderId, t.kind),
 		index("enrichment_owner_status_idx").on(t.ownerId, t.status),
+	],
+);
+
+/** A browser request has its own identity even when two payloads deduplicate. */
+export const extensionReceipts = pgTable(
+	"extension_receipts",
+	{
+		ownerId: owner(),
+		installation: uuid("installation").notNull(),
+		requestId: uuid("request_id").notNull(),
+		build: text("build").notNull(),
+		recorder: integer("recorder").notNull(),
+		captureId: uuid("capture_id"),
+		documentId: uuid("document_id"),
+		duplicate: integer("duplicate").notNull(),
+		receivedAt: ts("received_at").defaultNow().notNull(),
+	},
+	(t) => [
+		uniqueIndex("extension_receipt_request_idx").on(
+			t.ownerId,
+			t.installation,
+			t.requestId,
+		),
+		index("extension_receipt_owner_idx").on(t.ownerId, t.receivedAt),
 	],
 );

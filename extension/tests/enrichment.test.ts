@@ -72,7 +72,7 @@ describe("classifyFetch", () => {
 		);
 		expect(login.kind).toBe("signed_out");
 		expect(classifyFetch(facts({ status: 403, html: "" }), AMAZON_ID).kind).toBe("signed_out");
-		expect(classifyFetch(facts({ status: 404, html: "" }), AMAZON_ID).kind).toBe("signed_out");
+		expect(classifyFetch(facts({ status: 404, html: "" }), AMAZON_ID).kind).toBe("missing");
 		expect(classifyFetch(facts({ html: '<form><input type="password" name="p"></form>' }), AMAZON_ID).kind).toBe(
 			"signed_out",
 		);
@@ -137,13 +137,13 @@ describe("result handling", () => {
 		for (const [outcome, expected] of cases) {
 			const result = resultFor(outcome);
 			expect(result).toEqual(expected);
-			expect(enrichmentResultRequestSchema.safeParse(result).success).toBe(true);
+			expect(enrichmentResultRequestSchema.safeParse({ ...result, lease: captureId }).success).toBe(true);
 		}
 		expect(resultFor({ kind: "error", message: "x".repeat(5000) }).error).toHaveLength(2000);
 	});
 	it("parses the next-tasks response and extracts titles", () => {
 		const parsed = enrichmentNextResponseSchema.parse({
-			tasks: [{ id: captureId, source: "amazon", externalOrderId: AMAZON_ID, url: AMAZON_URL }],
+			tasks: [{ id: captureId, lease: captureId, source: "amazon", externalOrderId: AMAZON_ID, url: AMAZON_URL }],
 		});
 		expect(parsed.pending).toBe(0);
 		expect(htmlTitle(detailHtml)).toBe("Order Details");
