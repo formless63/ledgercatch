@@ -99,7 +99,7 @@ async function runParser(
 	// Manual "track this page" captures and unknown stores go to AI extraction.
 	if (capture.kind === "page_text" || input.source === "generic") {
 		const result = await extractWithAi(input);
-		return { result, parserId: "ai", version: 1 };
+		return { result, parserId: "ai", version: 2 };
 	}
 	return {
 		result: { outcome: "unsupported", reason: `No parser for ${input.source}` },

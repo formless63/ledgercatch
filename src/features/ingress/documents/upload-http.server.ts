@@ -29,6 +29,7 @@ const ACCEPTED = new Set([
 export type UploadResult = {
 	fileName: string;
 	ok: boolean;
+	retryable?: boolean;
 	error?: string;
 	captureId?: string;
 	documentId?: string;
@@ -40,6 +41,9 @@ export async function uploadImportDocuments(request: Request) {
 	const session = await auth.api.getSession({ headers: request.headers });
 	const userId = session?.user?.id;
 	if (!userId) return Response.json({ error: "Unauthorized" }, { status: 401 });
+	const expected = request.headers.get("X-Capture-Owner");
+	if (expected !== null && expected !== encodeURIComponent(userId))
+		return Response.json({ error: "Account changed" }, { status: 409 });
 	let form: FormData;
 	try {
 		form = await readMultipart(
@@ -64,11 +68,11 @@ export async function uploadImportDocuments(request: Request) {
 		);
 	const kind = form.get("kind") === "receipt" ? "receipt" : "invoice";
 	// Optional hints from the mobile capture page; shown in the review screen.
-	const textField = (name: string) => {
+	const textField = (name: string, limit = 500) => {
 		const value = form.get(name);
-		return typeof value === "string" ? value.trim().slice(0, 500) : "";
+		return typeof value === "string" ? value.trim().slice(0, limit) : "";
 	};
-	const noteField = textField("note");
+	const noteField = textField("note", 2000);
 	const merchantHint = textField("merchantHint");
 	const entityHint = textField("entityId");
 	const source = storeIdSchema
@@ -135,7 +139,13 @@ export async function uploadImportDocuments(request: Request) {
 			await db
 				.update(documents)
 				.set({ captureId: capture.captureId })
-				.where(and(eq(documents.id, stored.id), isNull(documents.captureId)));
+				.where(
+					and(
+						eq(documents.ownerId, userId),
+						eq(documents.id, stored.id),
+						isNull(documents.captureId),
+					),
+				);
 			results.push({
 				fileName,
 				ok: true,
@@ -143,14 +153,18 @@ export async function uploadImportDocuments(request: Request) {
 				documentId: stored.id,
 				created: capture.created,
 			});
-		} catch (error) {
+		} catch {
 			results.push({
 				fileName,
 				ok: false,
-				error: error instanceof Error ? error.message : "Upload failed",
+				retryable: true,
+				error: "Could not store this file. Retry the upload.",
 			});
 		}
 	}
 	const anyOk = results.some((r) => r.ok);
-	return Response.json({ results }, { status: anyOk ? 201 : 400 });
+	return Response.json(
+		{ results },
+		{ status: anyOk ? 201 : results.some((r) => r.retryable) ? 503 : 400 },
+	);
 }

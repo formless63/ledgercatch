@@ -17,7 +17,7 @@ import {
 	type SQL,
 	sql,
 } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { db } from "#/db";
 import { publishLedgerEvent } from "#/features/ledger/events.server";
 import {
@@ -179,6 +179,14 @@ export async function getDocumentReviewForOwner(
 	captureId: string,
 ) {
 	const capture = await ownedCapture(ownerId, captureId);
+	const hints = z
+		.object({
+			hints: z.object({
+				merchant: z.string().max(500),
+				entityId: z.string().max(500),
+			}),
+		})
+		.safeParse(capture.bodyJson);
 	const [document] = capture.documentId
 		? await db
 				.select({
@@ -217,6 +225,7 @@ export async function getDocumentReviewForOwner(
 			source: capture.source,
 			title: capture.pageTitle,
 			note: capture.note,
+			hints: hints.success ? hints.data.hints : null,
 			receivedAt: capture.receivedAt.toISOString(),
 		},
 		document: document ?? null,
@@ -313,7 +322,7 @@ export async function createOrderFromDocumentForOwner(
 	const parsed: ParsedOrder = {
 		externalOrderId,
 		merchantName: input.merchantName,
-		orderDate: input.orderDate ?? capture.capturedAt.toISOString().slice(0, 10),
+		orderDate: input.orderDate,
 		status: "placed",
 		currency,
 		subtotalMinor: minor(input.subtotal),

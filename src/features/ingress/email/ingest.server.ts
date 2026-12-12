@@ -8,7 +8,8 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "#/db";
 import { storeDocument } from "#/features/ledger/documents.server";
 import { captures, documents } from "#/features/ledger/schema";
-import { getLogger } from "#/integrations/observability/runtime.server";
+import { loadCaptureBody } from "#/features/ops/compaction.server";
+import { sendJobInTransaction } from "#/integrations/jobs/client.server";
 import type { DocumentKind } from "#/shared/capture";
 import { MAX_DOCUMENT_BYTES } from "#/shared/capture";
 import { createServerCapture } from "../captures.server";
@@ -87,69 +88,38 @@ export async function ingestRawEmail(
 	const rawHash = createHash("sha256").update(rawMime).digest("hex");
 	const sourceRef = (mime.messageId || `sha256:${rawHash}`).slice(0, 900);
 
-	// Cheap idempotency check before touching object storage.
-	const [existing] = await db
-		.select({ id: captures.id })
-		.from(captures)
-		.where(
-			and(
-				eq(captures.ownerId, ownerId),
-				eq(captures.channel, "email"),
-				eq(captures.sourceRef, sourceRef),
-			),
-		);
-	if (existing)
-		return {
-			captureId: existing.id,
-			created: false,
-			messageId: mime.messageId,
-			source: mime.source,
-			subject: mime.subject,
-		};
-
 	const ref = mime.messageId || rawHash;
 	const originUrl = `email:${ref}`.slice(0, 2000);
-	let emlDocumentId: string | null = null;
-	try {
-		const stored = await storeDocument({
-			ownerId,
-			bytes: rawMime,
-			contentType: "message/rfc822",
-			fileName: `${safeBase(mime.subject)}.eml`,
-			kind: "other",
-			source: mime.source,
-			originUrl,
-		});
-		emlDocumentId = stored.id;
-	} catch (error) {
-		// Storage outages must not lose the email: body_json still has it.
-		getLogger().warn({ err: error }, "ingress.email: could not store .eml");
-	}
+	// Acknowledge only after storing the original and every supported part.
+	// Hash deduplication makes a retry after a partial write safe.
+	const original = await storeDocument({
+		ownerId,
+		bytes: rawMime,
+		contentType: "message/rfc822",
+		fileName: `${safeBase(mime.subject)}.eml`,
+		kind: "other",
+		source: mime.source,
+		originUrl,
+	});
+	const emlDocumentId = original.id;
 
 	const attachmentDocs: EmailCaptureBody["attachments"] = [];
 	for (const attachment of storableAttachments(mime.attachments)) {
-		try {
-			const stored = await storeDocument({
-				ownerId,
-				bytes: attachment.content,
-				contentType: attachment.contentType,
-				fileName: attachment.fileName,
-				kind: attachmentKind(attachment.fileName, attachment.contentType),
-				source: mime.source,
-				originUrl,
-			});
-			attachmentDocs.push({
-				documentId: stored.id,
-				fileName: attachment.fileName,
-				contentType: attachment.contentType,
-				size: attachment.size,
-			});
-		} catch (error) {
-			getLogger().warn(
-				{ err: error, fileName: attachment.fileName },
-				"ingress.email: could not store attachment",
-			);
-		}
+		const stored = await storeDocument({
+			ownerId,
+			bytes: attachment.content,
+			contentType: attachment.contentType,
+			fileName: attachment.fileName,
+			kind: attachmentKind(attachment.fileName, attachment.contentType),
+			source: mime.source,
+			originUrl,
+		});
+		attachmentDocs.push({
+			documentId: stored.id,
+			fileName: attachment.fileName,
+			contentType: attachment.contentType,
+			size: attachment.size,
+		});
 	}
 
 	const body: EmailCaptureBody = {
@@ -189,7 +159,47 @@ export async function ingestRawEmail(
 		...(emlDocumentId ? [emlDocumentId] : []),
 		...attachmentDocs.map((a) => a.documentId),
 	];
-	if (created && docIds.length)
+	// Older successful acknowledgments could be missing parts. Never
+	// replace existing bodies or discard attachment identities on redelivery.
+	if (!created)
+		await db.transaction(async (tx) => {
+			const owned = and(
+				eq(captures.id, captureId),
+				eq(captures.ownerId, ownerId),
+				eq(captures.channel, "email"),
+			);
+			const [row] = await tx
+				.select({
+					documentId: captures.documentId,
+					bodyJson: captures.bodyJson,
+					bodyText: captures.bodyText,
+				})
+				.from(captures)
+				.where(owned)
+				.for("update");
+			if (!row) throw new Error("Email capture is missing");
+			const restored = await loadCaptureBody(row);
+			const previous = restored.bodyJson as EmailCaptureBody | null;
+			const saved = previous?.attachments ?? [];
+			const missing = attachmentDocs.filter(
+				(a) => !saved.some((old) => old.documentId === a.documentId),
+			);
+			if (row.documentId && !missing.length) return;
+			await tx
+				.update(captures)
+				.set({
+					documentId: row.documentId ?? emlDocumentId,
+					bodyText: restored.bodyText,
+					bodyJson: {
+						...(previous ?? body),
+						attachments: [...saved, ...missing],
+					},
+				})
+				.where(owned);
+			if (missing.length)
+				await sendJobInTransaction(tx, "captures.process", { captureId });
+		});
+	if (docIds.length)
 		await db
 			.update(documents)
 			.set({ captureId })

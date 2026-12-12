@@ -38,17 +38,19 @@ export function useOnline() {
 	);
 }
 
-export function useCaptureQueue() {
+export function useCaptureQueue(ownerId: string) {
 	const [queue, setQueue] = useState<CaptureQueue | null>(null);
 
 	useEffect(() => {
 		let cancelled = false;
-		void openQueueStore().then(async ({ store, persistent }) => {
+		const controller = new AbortController();
+		void openQueueStore(ownerId).then(async ({ store, persistent }) => {
 			if (cancelled) return;
 			const next = createCaptureQueue({
 				store,
 				persistent,
-				upload: xhrUpload,
+				upload: (item, progress) =>
+					xhrUpload(item, progress, ownerId, controller.signal),
 				isOnline: () => navigator.onLine,
 			});
 			await next.load();
@@ -58,8 +60,9 @@ export function useCaptureQueue() {
 		});
 		return () => {
 			cancelled = true;
+			controller.abort();
 		};
-	}, []);
+	}, [ownerId]);
 
 	useEffect(() => {
 		if (!queue) return;

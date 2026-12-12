@@ -163,16 +163,21 @@ export async function handleInboundEmail(
 		await db
 			.update(ingressSources)
 			.set({ status: "ok", lastError: null, lastRunAt: new Date() })
-			.where(eq(ingressSources.id, source.id));
+			.where(
+				and(
+					eq(ingressSources.id, source.id),
+					eq(ingressSources.ownerId, source.ownerId),
+				),
+			);
 		return json(202, {
 			captureId: result.captureId,
 			status: result.created ? "accepted" : "duplicate",
 			store: result.source,
 		});
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+	} catch {
+		const message = "Email storage incomplete. Retry delivery.";
 		getLogger().error(
-			{ err: error, sourceId: source.id },
+			{ sourceId: source.id },
 			"ingress.inbound_email: ingest failed",
 		);
 		await db
@@ -182,8 +187,13 @@ export async function handleInboundEmail(
 				lastError: message.slice(0, 2000),
 				lastRunAt: new Date(),
 			})
-			.where(eq(ingressSources.id, source.id))
+			.where(
+				and(
+					eq(ingressSources.id, source.id),
+					eq(ingressSources.ownerId, source.ownerId),
+				),
+			)
 			.catch(() => {});
-		return json(500, { error: "ingest_failed" });
+		return json(503, { error: "ingest_failed" });
 	}
 }

@@ -120,14 +120,14 @@ export async function extractWithAi(input: ParserInput): Promise<ParseResult> {
 						.replace(/<[^>]+>/g, " ")
 						.replace(/\s+/g, " ")
 				: JSON.stringify(input.payload.body);
-	const note = input.payload.type === "text" ? input.payload.note : undefined;
+	// Keep URL, title, capture timestamp and private notes local.
 	const { object } = await generateStructured(
 		{
 			messages: [
 				{ role: "system", content: SYSTEM_PROMPT },
 				{
 					role: "user",
-					content: `URL: ${input.pageUrl}\nTitle: ${input.pageTitle}\n${note ? `User note: ${note}\n` : ""}Captured: ${input.capturedAt}\n---\n${redactForAi(text).slice(0, 60_000)}`,
+					content: redactForAi(text).slice(0, 60_000),
 				},
 			],
 			temperature: 0,
@@ -147,7 +147,7 @@ export async function extractWithAi(input: ParserInput): Promise<ParseResult> {
 			externalOrderId: order.orderNumber.trim(),
 			merchantName: order.merchantName ?? merchantFallback,
 			orderUrl: input.pageUrl,
-			orderDate: order.orderDate ?? input.capturedAt.slice(0, 10),
+			orderDate: order.orderDate ?? undefined,
 			status: order.status ?? "unknown",
 			currency: order.currency?.toUpperCase(),
 			subtotalMinor: toMinor(order.subtotal),

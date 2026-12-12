@@ -75,16 +75,6 @@ async function aiFallback(
 					return shop.orderUrl ?? `https://${shop.host}/`;
 				})()
 			: `https://www.${email.source}.com/`;
-	const header = [
-		`From: ${email.from?.name ?? ""} <${email.from?.address ?? ""}>`,
-		`Subject: ${email.subject}`,
-		`Date: ${email.date ?? ""}`,
-		email.attachments.length
-			? `Attachments: ${email.attachments.map((a) => a.fileName).join(", ")}`
-			: "",
-	]
-		.filter(Boolean)
-		.join("\n");
 	const result = await extractWithAi({
 		source: email.source,
 		kind: "page_text",
@@ -95,12 +85,12 @@ async function aiFallback(
 		orderIdHints: [],
 		payload: {
 			type: "text",
-			text: `${header}\n\n${ctx.lines.join("\n")}`.slice(0, 500_000),
+			text: ctx.lines.join("\n").slice(0, 500_000),
 			note: `Deterministic email parsers found nothing: ${reason}`,
 		},
 	});
 	if (result.outcome !== "orders") return null;
-	return { result, parserId: "email-ai", version: 1 };
+	return { result, parserId: "email-ai", version: 2 };
 }
 
 const INVOICE_HINT = /invoice|rechnung|factur|faktura|receipt|bill\b|beleg/i;
@@ -171,7 +161,7 @@ export async function parseEmailCapture(
 					reason: `AI extraction failed: ${error instanceof Error ? error.message : String(error)}`,
 				},
 				parserId: "email-ai",
-				version: 1,
+				version: 2,
 			}),
 		);
 		if (ai) outcome = ai;

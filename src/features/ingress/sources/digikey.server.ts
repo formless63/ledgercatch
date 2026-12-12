@@ -18,7 +18,7 @@
  * The website and invoices use the Sales Order ID, so that is our order id.
  */
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "#/db";
 import {
 	decryptSecret,
@@ -133,7 +133,12 @@ async function accessToken(source: IngressSourceRow): Promise<string> {
 		await db
 			.update(ingressSources)
 			.set({ secretCiphertext: ciphertext, updatedAt: new Date() })
-			.where(eq(ingressSources.id, source.id));
+			.where(
+				and(
+					eq(ingressSources.ownerId, source.ownerId),
+					eq(ingressSources.id, source.id),
+				),
+			);
 		source.secretCiphertext = ciphertext;
 	}
 	tokenCache.set(source.id, {
@@ -317,7 +322,7 @@ async function captureSalesOrder(
 ) {
 	const parsed = mapSalesOrder(so, parent);
 	if (!parsed) return { created: false, captureId: null };
-	const raw = JSON.stringify(so);
+	const raw = JSON.stringify([so, parsed]);
 	const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
 	const result = await createServerCapture({
 		ownerId: source.ownerId,
@@ -391,7 +396,12 @@ export const digikeySource: SourceModule = {
 
 	async poll(source) {
 		const config = digikeyConfig(source);
-		const cursor = (source.cursor ?? {}) as { lastEndDate?: string };
+		const cursor = (source.cursor ?? {}) as {
+			lastEndDate?: string;
+			start?: string;
+			end?: string;
+			nextPage?: number;
+		};
 		const now = new Date();
 		// Re-read a week of history: statuses and shipments keep changing.
 		const start = cursor.lastEndDate
@@ -399,10 +409,14 @@ export const digikeySource: SourceModule = {
 			: new Date(now.getTime() - (config.initialDays ?? 90) * 86_400_000);
 		let created = 0;
 		let seen = 0;
-		for (let page = 1; page <= MAX_PAGES; page++) {
+		const firstPage = cursor.nextPage ?? 1;
+		const windowStart = cursor.start ?? ymd(start);
+		const windowEnd = cursor.end ?? ymd(now);
+		let nextPage: number | null = null;
+		for (let page = firstPage; page < firstPage + MAX_PAGES; page++) {
 			const query = new URLSearchParams({
-				StartDate: ymd(start),
-				EndDate: ymd(now),
+				StartDate: windowStart,
+				EndDate: windowEnd,
 				PageNumber: String(page),
 				PageSize: String(PAGE_SIZE),
 			});
@@ -414,13 +428,24 @@ export const digikeySource: SourceModule = {
 					created++;
 			}
 			const orders = recs(rec(body)?.Orders).length;
-			const total = num(rec(body)?.TotalOrders) ?? 0;
-			if (orders < PAGE_SIZE || page * PAGE_SIZE >= total) break;
+			const total = num(rec(body)?.TotalOrders);
+			if (!Array.isArray(rec(body)?.Orders) && total !== 0)
+				throw new Error("Missing DigiKey orders page");
+			const more =
+				total == null ? orders === PAGE_SIZE : page * PAGE_SIZE < total;
+			if (!more) {
+				nextPage = null;
+				break;
+			}
+			if (!orders) throw new Error("Incomplete DigiKey orders page");
+			nextPage = page + 1;
 		}
 		return {
-			cursor: { lastEndDate: ymd(now) },
+			cursor: nextPage
+				? { start: windowStart, end: windowEnd, nextPage }
+				: { lastEndDate: windowEnd },
 			created,
-			summary: `${seen} sales order(s) since ${ymd(start)}, ${created} new/changed`,
+			summary: `${seen} sales order(s) since ${windowStart}, ${created} new/changed${nextPage ? `; continuing on page ${nextPage}` : ""}`,
 		};
 	},
 

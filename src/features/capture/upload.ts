@@ -11,6 +11,7 @@ const TIMEOUT_MS = 120_000;
 type ResultBody = {
 	results?: Array<{
 		ok: boolean;
+		retryable?: boolean;
 		error?: string;
 		captureId?: string;
 		documentId?: string;
@@ -25,21 +26,33 @@ export function classifyResponse(
 	body: ResultBody | null,
 ): UploadOutcome {
 	if (status === 0) return { type: "retry", error: "Network unavailable" };
-	if (status === 401 || status === 403)
+	if (status === 401 || status === 403 || status === 409)
 		return {
 			type: "retry",
 			error: "Signed out — sign in to resume",
 			auth: true,
 		};
 	const result = body?.results?.[0];
-	if (result?.ok && result.captureId)
+	if (status >= 500 || status === 429 || status === 408 || result?.retryable)
+		return { type: "retry", error: "Temporary upload failure" };
+	if (
+		status >= 200 &&
+		status < 300 &&
+		body?.results?.length === 1 &&
+		result?.ok === true &&
+		typeof result.captureId === "string" &&
+		result.captureId &&
+		typeof result.documentId === "string" &&
+		result.documentId &&
+		typeof result.created === "boolean"
+	)
 		return {
 			type: "ok",
 			captureId: result.captureId,
 			documentId: result.documentId ?? null,
 			duplicate: result.created === false,
 		};
-	if (result && !result.ok)
+	if (result?.ok === false && status === 400)
 		return { type: "rejected", error: result.error ?? "Rejected by server" };
 	if (status === 413) return { type: "rejected", error: "File too large" };
 	if (status === 400)
@@ -56,8 +69,6 @@ export function buildForm(blob: Blob, fileName: string, meta: CaptureMeta) {
 	form.append("file", blob, fileName);
 	form.append("kind", meta.kind);
 	form.append("source", meta.source);
-	// Not yet persisted by the upload handler (see capture-page notes); sent
-	// so the server can adopt them without a client change.
 	if (meta.merchantHint) form.append("merchantHint", meta.merchantHint);
 	if (meta.entityId) form.append("entityId", meta.entityId);
 	if (meta.note) form.append("note", meta.note);
@@ -67,6 +78,8 @@ export function buildForm(blob: Blob, fileName: string, meta: CaptureMeta) {
 export function xhrUpload(
 	item: QueueItem,
 	onProgress: (fraction: number) => void,
+	ownerId: string,
+	signal: AbortSignal,
 ): Promise<UploadOutcome> {
 	return new Promise((resolve) => {
 		if (!item.blob) {
@@ -75,6 +88,12 @@ export function xhrUpload(
 		}
 		const xhr = new XMLHttpRequest();
 		xhr.open("POST", UPLOAD_URL);
+		if (signal.aborted)
+			return resolve({ type: "retry", error: "Account closed", auth: true });
+		const abort = () => xhr.abort();
+		signal.addEventListener("abort", abort, { once: true });
+		xhr.onloadend = () => signal.removeEventListener("abort", abort);
+		xhr.setRequestHeader("X-Capture-Owner", encodeURIComponent(ownerId));
 		xhr.timeout = TIMEOUT_MS;
 		xhr.responseType = "text";
 		xhr.upload.onprogress = (event) => {
