@@ -11,3 +11,7 @@ Generate and review additive Drizzle migrations; never edit applied history or u
 Keep names configurable through APP_NAME, VITE_APP_NAME and EXT_APP_NAME. Never commit secrets, real captures, databases or personal data. Tests run only on disposable development databases. Serialize heavy checks/builds.
 
 Run affected tests, `bun run lint`, `bun run typecheck`, and application/extension builds. Use GitHub Issues for public work tracking. No tooling depends on a containing repository. Publishing, remote pushes and deployment require explicit owner authorization.
+
+## Receipt visibility
+
+Allow complete receipts for authorized recipients after a visible warning. Keep structured lines scoped to their entity. Before granting access, show the recipient, eligible lines and original files, and warn that a complete invoice or receipt can disclose other entities’ purchases. Never treat screenshots, captured pages or an owner’s unavailable decision as a verified receipt.
