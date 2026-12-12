@@ -4,8 +4,11 @@
  */
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "#/db";
-import { findOwnedDocument } from "#/features/ledger/ledger.server";
-import { audit } from "#/features/ledger/orders.server";
+import {
+	linkInTransaction,
+	unlinkForOwner,
+} from "#/features/ledger/evidence.server";
+
 import { documents } from "#/features/ledger/schema";
 import { assertOwnedOrder } from "./owner.server";
 import { documentLinks } from "./schema";
@@ -19,67 +22,11 @@ export async function linkDocumentToOrderForOwner(
 	documentId: string,
 	orderId: string,
 ) {
-	const doc = await findOwnedDocument(ownerId, documentId);
-	if (!doc) throw new Error("NOT_FOUND");
-	await assertOwnedOrder(ownerId, orderId);
-	if (doc.orderId === orderId) return { ok: true, primary: true };
-	return db.transaction(async (tx) => {
-		const actor = { type: "user" as const, id: ownerId };
-		if (!doc.orderId) {
-			await tx
-				.update(documents)
-				.set({ orderId })
-				.where(eq(documents.id, doc.id));
-			await audit(tx, actor, "order.document_linked", orderId, {
-				documentId: doc.id,
-				fileName: doc.fileName,
-				primary: true,
-			});
-			return { ok: true, primary: true };
-		}
-		await tx
-			.insert(documentLinks)
-			.values({ documentId: doc.id, orderId })
-			.onConflictDoNothing();
-		await audit(tx, actor, "order.document_linked", orderId, {
-			documentId: doc.id,
-			fileName: doc.fileName,
-			primary: false,
-			primaryOrderId: doc.orderId,
-		});
-		return { ok: true, primary: false };
-	});
+	return db.transaction((tx) =>
+		linkInTransaction(tx, ownerId, documentId, orderId),
+	);
 }
-
-/** Remove an extra link (primary links are managed by attachDocumentToOrder). */
-export async function unlinkDocumentFromOrderForOwner(
-	ownerId: string,
-	documentId: string,
-	orderId: string,
-) {
-	const doc = await findOwnedDocument(ownerId, documentId);
-	if (!doc) throw new Error("NOT_FOUND");
-	await db.transaction(async (tx) => {
-		const removed = await tx
-			.delete(documentLinks)
-			.where(
-				and(
-					eq(documentLinks.documentId, doc.id),
-					eq(documentLinks.orderId, orderId),
-				),
-			)
-			.returning({ orderId: documentLinks.orderId });
-		if (removed.length)
-			await audit(
-				tx,
-				{ type: "user", id: ownerId },
-				"order.document_unlinked",
-				orderId,
-				{ documentId: doc.id, fileName: doc.fileName },
-			);
-	});
-	return { ok: true };
-}
+export const unlinkDocumentFromOrderForOwner = unlinkForOwner;
 
 /** Documents linked to an order through extra links (not the primary). */
 export async function listLinkedDocumentsForOwner(

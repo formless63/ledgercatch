@@ -13,6 +13,7 @@ import {
 } from "drizzle-orm";
 import type { z } from "zod";
 import { db } from "#/db";
+import { eligibleDocumentForOrder } from "#/features/ledger/attachment-scope";
 import { audit } from "#/features/ledger/orders.server";
 import { documents, orderItems, orders } from "#/features/ledger/schema";
 import { warrantyExpiry } from "./assets";
@@ -182,12 +183,7 @@ export async function saveAssetForOwner(
 				const docs = await tx
 					.select({ id: documents.id })
 					.from(documents)
-					.where(
-						and(
-							eq(documents.orderId, orderId),
-							inArray(documents.kind, ["invoice", "receipt"]),
-						),
-					);
+					.where(eligibleDocumentForOrder(ownerId, orderId));
 				if (docs.length)
 					await tx
 						.insert(assetDocuments)
