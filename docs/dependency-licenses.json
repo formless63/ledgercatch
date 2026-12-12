@@ -2958,12 +2958,6 @@
     "licenseTextIncluded": true
   },
   {
-    "name": "concat-map",
-    "version": "0.0.1",
-    "license": "MIT",
-    "licenseTextIncluded": true
-  },
-  {
     "name": "confbox",
     "version": "0.2.4",
     "license": "MIT",
@@ -3061,7 +3055,7 @@
   },
   {
     "name": "cross-spawn",
-    "version": "7.0.6",
+    "version": "7.1.1",
     "license": "MIT",
     "licenseTextIncluded": true
   },
@@ -3097,13 +3091,7 @@
   },
   {
     "name": "css-what",
-    "version": "6.2.2",
-    "license": "BSD-2-Clause",
-    "licenseTextIncluded": true
-  },
-  {
-    "name": "css-what",
-    "version": "8.0.0",
+    "version": "8.1.0",
     "license": "BSD-2-Clause",
     "licenseTextIncluded": true
   },
@@ -3750,12 +3738,6 @@
     "licenseTextIncluded": true
   },
   {
-    "name": "fs.realpath",
-    "version": "1.0.0",
-    "license": "ISC",
-    "licenseTextIncluded": true
-  },
-  {
     "name": "function-bind",
     "version": "1.1.2",
     "license": "MIT",
@@ -4143,12 +4125,6 @@
     "name": "immer",
     "version": "11.1.18",
     "license": "MIT",
-    "licenseTextIncluded": true
-  },
-  {
-    "name": "inflight",
-    "version": "1.0.6",
-    "license": "ISC",
     "licenseTextIncluded": true
   },
   {
@@ -5059,7 +5035,7 @@
   },
   {
     "name": "minimatch",
-    "version": "11.0.9",
+    "version": "11.0.10",
     "license": "BlueOak-1.0.0",
     "licenseTextIncluded": true
   },
@@ -5318,12 +5294,6 @@
   {
     "name": "parseurl",
     "version": "1.3.3",
-    "license": "MIT",
-    "licenseTextIncluded": true
-  },
-  {
-    "name": "path-is-absolute",
-    "version": "1.0.1",
     "license": "MIT",
     "licenseTextIncluded": true
   },
@@ -6361,7 +6331,7 @@
   },
   {
     "name": "terser",
-    "version": "5.51.2",
+    "version": "5.51.3",
     "license": "BSD-2-Clause",
     "licenseTextIncluded": true
   },
@@ -7027,7 +6997,7 @@
   },
   {
     "name": "ws",
-    "version": "8.21.3",
+    "version": "8.23.0",
     "license": "MIT",
     "licenseTextIncluded": true
   },
