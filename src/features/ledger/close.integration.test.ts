@@ -129,6 +129,109 @@ describe.skipIf(!process.env.DATABASE_URL)("close report", async () => {
 			[],
 		);
 	});
+	it("counts verified category receipts through failed retries, stale evidence and confirmed reversal", async () => {
+		const connectionId = crypto.randomUUID(),
+			exportId = crypto.randomUUID(),
+			attemptId = crypto.randomUUID();
+		const [allocation] = await db
+			.select()
+			.from(s.allocations)
+			.where(eq(s.allocations.entityId, b));
+		await db.insert(s.connections).values({
+			id: connectionId,
+			ownerId,
+			name: "Test",
+			provider: "invoice_ninja",
+			entityId: b,
+			config: {},
+		});
+		const common = {
+			orderId,
+			connectionId,
+			entityId: b,
+			currency: "JPY",
+			amountMinor: 36,
+			allocationId: allocation.id,
+		};
+		await db.insert(s.exports).values({
+			...common,
+			id: exportId,
+			attemptId,
+			status: "stale",
+			remoteId: "unverified",
+		});
+		await db.insert(s.exportAttempts).values({
+			...common,
+			id: attemptId,
+			exportId,
+			ownerId,
+			grossMinor: 40,
+			provider: "invoice_ninja",
+			reference: "split",
+			snapshot: {
+				destination: "test",
+				destinationName: "Test",
+				orderRef: "manual split",
+				vendorName: "test",
+				date: range.from,
+				reimbursable: true,
+				mixed: true,
+				documents: [],
+				categories: [14, 22].map((amountMinor) => ({
+					name: null,
+					categoryId: null,
+					amountMinor,
+					lineSummary: [],
+				})),
+			},
+		});
+		const read = () => getInsightsForOwner(ownerId, { ...range, entityId: b });
+		expect((await read()).totals).toMatchObject([
+			{ exportedMinor: 0, unknownExports: 1 },
+		]);
+		const receipt = (n: number) =>
+			db.insert(s.exportReceipts).values({
+				ownerId,
+				attemptId,
+				reference: `split-${n}`,
+				remoteId: `confirmed-${n}`,
+			});
+		await receipt(1);
+		expect((await read()).totals).toMatchObject([
+			{ exportedMinor: 14, unknownExports: 1 },
+		]);
+		await receipt(2);
+		await db
+			.update(s.exports)
+			.set({ status: "sent" })
+			.where(eq(s.exports.id, exportId));
+		expect(await read()).toMatchObject({
+			changedExports: 0,
+			totals: [{ exportedMinor: 36, unknownExports: 0 }],
+		});
+		await db.insert(s.documents).values({
+			ownerId,
+			orderId,
+			kind: "receipt",
+			fileName: "test",
+			sizeBytes: 1,
+			storageKey: "test",
+			sha256: crypto.randomUUID(),
+			contentType: "text/plain",
+		});
+		expect(await read()).toMatchObject({
+			changedExports: 1,
+			totals: [{ exportedMinor: 36, withEvidence: 1 }],
+		});
+		await db
+			.update(s.exports)
+			.set({ status: "skipped", reviewedAt: new Date() })
+			.where(eq(s.exports.id, exportId));
+		expect(await read()).toMatchObject({
+			changedExports: 0,
+			totals: [{ exportedMinor: 0, unknownExports: 0 }],
+		});
+	});
 	it("keeps submitted history after page 100, including totals for empty pages", async () => {
 		await db.insert(s.claims).values(
 			Array.from({ length: 103 }, () => ({
@@ -146,6 +249,15 @@ describe.skipIf(!process.env.DATABASE_URL)("close report", async () => {
 			offset: 100,
 			status: "submitted",
 		});
+		const { previewShareForOwner } = await import("../sharing/sharing.server");
+		expect(
+			(
+				await previewShareForOwner(ownerId, {
+					entityId: b,
+					email: "viewer@example.test",
+				})
+			).claims,
+		).toHaveLength(103);
 		expect(page.total).toBe(103);
 		expect(page.claims).toHaveLength(3);
 		expect((await listClaims(ownerId, { limit: 100, offset: 200 })).total).toBe(

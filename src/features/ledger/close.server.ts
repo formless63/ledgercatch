@@ -1,7 +1,7 @@
 import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { db } from "#/db";
 import { enrichmentTasks } from "../ingress/schema";
-import { claimDecision } from "../lifecycle/refunds";
+import { claimDecision, type NetAllocation } from "../lifecycle/refunds";
 import { netAllocationsForOrders } from "../lifecycle/refunds.server";
 import { refunds } from "../lifecycle/schema";
 import {
@@ -9,6 +9,7 @@ import {
 	transactionMatches as matches,
 } from "../money/schema";
 import {
+	eligibleDocumentForOrder,
 	evidenceCountForOrder,
 	missingEvidenceForOrder,
 } from "./attachment-scope";
@@ -18,6 +19,9 @@ import {
 	allocations,
 	categories,
 	claimLines,
+	claims,
+	connections,
+	documents,
 	entities,
 	exportAttempts,
 	exportReceipts,
@@ -90,11 +94,15 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 	);
 	const lines = index(
 		await tx
-			.select({ orderId: orders.id, line: claimLines })
+			.select({ orderId: orders.id, line: claimLines, status: claims.status })
 			.from(orders)
 			.innerJoin(
 				claimLines,
 				and(eq(claimLines.orderId, orders.id), eq(claimLines.ownerId, ownerId)),
+			)
+			.innerJoin(
+				claims,
+				and(eq(claims.id, claimLines.claimId), eq(claims.ownerId, ownerId)),
 			)
 			.where(where),
 	);
@@ -169,9 +177,11 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 				attempt: exportAttempts.id,
 				entityId: exports.entityId,
 				allocationId: exports.allocationId,
-				amount: exports.amountMinor,
+
 				currency: exports.currency,
 				status: exports.status,
+				reviewed: exports.reviewedAt,
+				changedFiles: sql<boolean>`"export_attempts"."snapshot"->'documents' is distinct from (select coalesce(jsonb_agg(jsonb_build_object('id',"documents"."id",'fileName',"documents"."file_name",'sizeBytes',"documents"."size_bytes",'contentType',"documents"."content_type",'sha256',"documents"."sha256",'kind',"documents"."kind") order by "documents"."id"),'[]'::jsonb) from ${documents} where ${eligibleDocumentForOrder(ownerId, sql`"orders"."id"`)})`,
 				sent: exports.sentAt,
 				remote: exports.remoteId,
 				net: exportAttempts.amountMinor,
@@ -184,6 +194,13 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 			})
 			.from(orders)
 			.innerJoin(exports, eq(exports.orderId, orders.id))
+			.innerJoin(
+				connections,
+				and(
+					eq(connections.id, exports.connectionId),
+					eq(connections.ownerId, ownerId),
+				),
+			)
 			.leftJoin(
 				exportAttempts,
 				and(
@@ -220,15 +237,7 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 				.where(eq(categories.ownerId, ownerId))
 		).map((c) => [c.id, c.name]),
 	);
-	const net = new Map<
-		string,
-		Awaited<ReturnType<typeof netAllocationsForOrders>> extends Map<
-			string,
-			infer T
-		>
-			? T
-			: never
-	>();
+	const net = new Map<string, NetAllocation[]>();
 	for (let i = 0; i < purchases.length; i += 1000)
 		for (const [key, value] of await netAllocationsForOrders(
 			purchases.slice(i, i + 1000).map((p) => p.id),
@@ -283,10 +292,11 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 				})),
 			};
 		});
-		const snapshots = history.map(({ line: l }) => {
+		const snapshots = history.map(({ line: l, status }) => {
 			const a = parts.find((p) => p.id === l.allocationId);
 			return {
 				id: l.claimId,
+				status,
 				amountMinor: l.amountMinor,
 				currency: l.currency,
 				changed:
@@ -297,12 +307,32 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 					o.methodId !== l.paymentMethodId ||
 					o.payer !== l.payerEntityId ||
 					a.entityId !== l.entityId ||
-					o.orderDate !== l.orderDate,
+					o.orderDate !== l.orderDate ||
+					o.source !== l.source ||
+					o.externalOrderId !== l.externalOrderId ||
+					o.merchantName !== l.merchantName ||
+					!!(
+						l.categoryBreakdown &&
+						JSON.stringify(
+							l.categoryBreakdown.map((p) => [p.categoryId, p.amountMinor]),
+						) !==
+							JSON.stringify(
+								a.categories.map((p) => [p.categoryId, p.amountMinor]),
+							)
+					),
 			};
 		});
 		const exported = requests.map((r) => {
 			const current = parts.find((p) => p.id === r.allocationId);
-			const complete = !!(r.sent || r.remote || r.status === "sent");
+			// Only receipts prove a provider acknowledged a specific category.
+			// Failed pushes and unverified duplicates can also supply a remote ID.
+			const unverified = !!(
+				r.sent ||
+				r.remote ||
+				r.status === "sent" ||
+				r.status === "stale" ||
+				r.status === "failed"
+			);
 			const settled =
 				r.parts?.filter((_, i) =>
 					receipts.has(
@@ -312,23 +342,28 @@ async function readCohort(tx: Tx, ownerId: string, range: Range, id?: string) {
 							(r.parts?.length === 1 ? "" : `-${i + 1}`),
 					),
 				) ?? [];
-			const amountMinor = complete
-				? (r.net ?? r.amount)
-				: settled.reduce((s, p) => s + p.amountMinor, 0);
+			const amountMinor = settled.reduce((s, p) => s + p.amountMinor, 0);
 			const currency = r.original ?? r.currency;
 			return {
 				id: r.id,
 				currency,
 				amountMinor,
-				posted: complete || settled.length > 0,
+				reviewed: !!r.reviewed,
+				posted: !r.reviewed && settled.length > 0,
+				incomplete:
+					!r.reviewed &&
+					(!r.parts?.length || settled.length !== r.parts.length) &&
+					(settled.length > 0 || unverified),
 				changed:
-					r.status === "stale" ||
-					!!(
-						r.attempt &&
-						(!current ||
-							current.netMinor !== r.net ||
-							current.currency !== currency)
-					),
+					!r.reviewed &&
+					(r.status === "stale" ||
+						!!(
+							r.attempt &&
+							(r.changedFiles ||
+								!current ||
+								current.netMinor !== r.net ||
+								current.currency !== currency)
+						)),
 			};
 		});
 		return [
@@ -409,15 +444,17 @@ function reconcile(o: Purchase, scoped: boolean) {
 				refunded,
 				net: gross === null ? null : gross - refunded,
 				verified: o.payer ? allocated : 0,
+				mapped: !!o.payer,
 				pending,
 				recorded: paid.reduce((s, r) => s + r.amount, 0),
 				payments: paid.length,
 				confirmed: matched.reduce((s, r) => s + r.amount, 0),
 				charges: matched.length,
-				exported: postings.reduce((s, r) => s + (r.amountMinor ?? 0), 0),
-				unknownExports: postings.filter(
-					(p) => p.posted && (p.amountMinor === null || !p.currency),
-				).length,
+				exported: postings.reduce(
+					(s, r) => s + (r.posted ? (r.amountMinor ?? 0) : 0),
+					0,
+				),
+				unknownExports: postings.filter((p) => p.incomplete).length,
 				claims: history,
 				postings,
 				business: parts.some((p) => p.business),
@@ -470,6 +507,7 @@ export async function weeklyForOwner(ownerId: string, range: Range) {
 	const tasks = await db
 		.select({
 			id: enrichmentTasks.orderId,
+			requestId: enrichmentTasks.id,
 			fields: enrichmentTasks.fieldsFilled,
 			status: enrichmentTasks.status,
 		})
