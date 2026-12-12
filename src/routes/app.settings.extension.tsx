@@ -200,7 +200,7 @@ function ExtensionPage() {
 						/>
 						<span className="font-mono text-muted-foreground">
 							{last
-								? `Last capture ${formatRelative(last.receivedAt)}`
+								? `Last capture ${formatRelative(last.receivedAt.toISOString())}`
 								: "No captures yet"}
 						</span>
 					</span>
@@ -350,7 +350,7 @@ function ExtensionPage() {
 							<option value="">All installations</option>
 							{captures.data?.installations.map((x) => (
 								<option key={x.id} value={x.id}>
-									{x.id.slice(0, 8)} · {formatRelative(x.last)}
+									{x.id.slice(0, 8)} · {formatRelative(x.last.toISOString())}
 								</option>
 							))}
 						</select>
@@ -402,7 +402,7 @@ function ExtensionPage() {
 												{capture.status.replace("_", " ")}
 											</Tag>
 											<span className="font-mono text-[10px] text-muted-foreground">
-												{formatRelative(capture.receivedAt)}
+												{formatRelative(capture.receivedAt.toISOString())}
 											</span>
 										</span>
 									</li>
@@ -430,7 +430,10 @@ function ExtensionPage() {
 							return (
 								<div key={source} className="border-t py-2 text-xs">
 									<StoreMark source={source} /> · Last accepted detail{" "}
-									{stats?.lastDetail ? formatRelative(stats.lastDetail) : "—"} ·{" "}
+									{stats?.lastDetail
+										? formatRelative(stats.lastDetail.toISOString())
+										: "—"}{" "}
+									·{" "}
 									{stats
 										? `${Math.round(
 												(100 * Number(stats.duplicates)) / stats.total,
