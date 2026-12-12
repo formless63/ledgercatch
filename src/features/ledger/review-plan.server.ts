@@ -5,7 +5,6 @@ import { db } from "#/db";
 import { publishLedgerEvent } from "./events.server";
 import type { ruleInput } from "./inputs";
 import { audit, recomputeAllocations, type Tx } from "./orders.server";
-import { emitOrderEvent } from "./outbound.server";
 import type { reviewInput } from "./review-input";
 import {
 	evaluateRules,
@@ -24,6 +23,7 @@ import {
 	reviewBatches,
 	rules,
 } from "./schema";
+import { recordOrderChanges } from "./transitions.server";
 
 type Request = z.output<typeof reviewInput>;
 type Order = typeof orders.$inferSelect;
@@ -336,7 +336,7 @@ async function write(
 	previous: ReviewSnapshot,
 	undo = false,
 ) {
-	await tx
+	const [after] = await tx
 		.update(orders)
 		.set({
 			...state,
@@ -348,7 +348,10 @@ async function write(
 						: new Date(),
 			updatedAt: new Date(),
 		})
-		.where(and(eq(orders.ownerId, ownerId), eq(orders.id, id)));
+		.where(and(eq(orders.ownerId, ownerId), eq(orders.id, id)))
+		.returning();
+	if (!after) throw stale();
+	await recordOrderChanges(tx, previous, after);
 	if (
 		previous.entityId !== state.entityId ||
 		previous.categoryId !== state.categoryId ||
@@ -378,7 +381,7 @@ export async function commitReviewForOwner(
 			const plan = await buildPlan(tx, ownerId, input, true);
 			if (expected !== undefined && plan.token !== expected) throw stale();
 			const changed = plan.rows.filter((row) => row.changed.length);
-			if (!changed.length) return { changed: 0, batchId: null, events: [] };
+			if (!changed.length) return { changed: 0, batchId: null };
 			const ruleCounts = new Map<string, number>();
 			for (const row of changed) {
 				await write(tx, ownerId, row.id, row.after, row.before);
@@ -412,24 +415,12 @@ export async function commitReviewForOwner(
 			return {
 				changed: changed.length,
 				batchId,
-				events: changed.map((row) => ({
-					id: row.id,
-					file:
-						row.after.reviewState === "filed" &&
-						row.before.reviewState !== "filed",
-					assign:
-						row.after.entityId && row.after.entityId !== row.before.entityId,
-				})),
 			};
 		},
 		{ isolationLevel: "serializable" },
 	);
 	if (result.changed)
 		publishLedgerEvent(ownerId, { type: "orders", orderIds: [], created: 0 });
-	for (const event of result.events) {
-		if (event.assign) void emitOrderEvent(ownerId, event.id, "order.assigned");
-		if (event.file) void emitOrderEvent(ownerId, event.id, "order.filed");
-	}
 	return { changed: result.changed, batchId: result.batchId };
 }
 export async function undoReviewForOwner(ownerId: string, batchId: string) {

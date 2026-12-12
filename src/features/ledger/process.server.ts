@@ -28,7 +28,11 @@ import {
 	paymentMethods,
 	rules,
 } from "./schema";
-import { recordCaptureFailure, recordOrderCreated } from "./transitions.server";
+import {
+	recordCaptureFailure,
+	recordOrderChanges,
+	recordOrderCreated,
+} from "./transitions.server";
 
 function payloadOf(capture: typeof captures.$inferSelect): CapturePayload {
 	if (capture.kind === "api_json")
@@ -159,7 +163,8 @@ export async function applyRulesToNewOrder(
 	const [order] = await tx
 		.select()
 		.from(orders)
-		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)));
+		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)))
+		.for("update");
 	if (!order || order.reviewState !== "inbox") return;
 	const protectedField = (field: string) => order.manualFields.includes(field);
 	const entityId =
@@ -170,7 +175,7 @@ export async function applyRulesToNewOrder(
 		protectedField("reimbursableOverride")
 	)
 		delete actions.reimbursable;
-	await tx
+	const [after] = await tx
 		.update(orders)
 		.set({
 			entityId,
@@ -193,7 +198,9 @@ export async function applyRulesToNewOrder(
 			ruleId: matchedRuleIds[0],
 			updatedAt: new Date(),
 		})
-		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)));
+		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)))
+		.returning();
+	if (after) await recordOrderChanges(tx, order, after);
 	await tx
 		.update(rules)
 		.set({ matchCount: sql`${rules.matchCount}+1`, lastMatchedAt: new Date() })

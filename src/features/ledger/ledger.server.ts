@@ -58,7 +58,7 @@ import type {
 	ruleInput,
 } from "./inputs";
 import { audit, recomputeAllocations, type Tx } from "./orders.server";
-import { afterClaims, emitOrderEvent } from "./outbound.server";
+import { afterClaims } from "./outbound.server";
 import { applyRulesToInbox, loadRuleSubject } from "./process.server";
 import { reviewConditions } from "./review-views.server";
 import { evaluateRules, ruleMatches } from "./rules";
@@ -81,7 +81,11 @@ import {
 	rules,
 	shipments,
 } from "./schema";
-import { recordOrderCreated, recordTransition } from "./transitions.server";
+import {
+	recordOrderChanges,
+	recordOrderCreated,
+	recordTransition,
+} from "./transitions.server";
 
 export async function requireUser() {
 	// Lazy: worker bundles reuse the *ForOwner cores without the request runtime.
@@ -601,40 +605,65 @@ export async function updateOrder(input: z.output<typeof orderUpdateInput>) {
 	return updateOrderForOwner((await requireUser()).id, input);
 }
 
-function manualDecisionFields(changes: Record<string, unknown>) {
-	const keys = Object.keys(changes).filter((k) => changes[k] !== undefined);
-	return sql`array(select distinct unnest(${orders.manualFields} || ${sql.param(keys)}::text[]))`;
+async function editOrdersForOwner(
+	ownerId: string,
+	ids: string[],
+	changes: Omit<z.output<typeof orderUpdateInput>, "id">,
+) {
+	await assertOwnedEntity(ownerId, changes.entityId);
+	await assertOwnedRefs(ownerId, changes);
+	const fields = Object.keys(changes).filter(
+		(k) => changes[k as keyof typeof changes] !== undefined,
+	);
+	return db.transaction(async (tx) => {
+		const owned = await tx
+			.select({
+				id: orders.id,
+				entityId: orders.entityId,
+				reviewState: orders.reviewState,
+			})
+			.from(orders)
+			.where(and(eq(orders.ownerId, ownerId), inArray(orders.id, ids)))
+			.orderBy(orders.id)
+			.for("update");
+		for (const before of owned) {
+			const [after] = await tx
+				.update(orders)
+				.set({
+					...changes,
+					manualFields: sql`array(select distinct unnest(${orders.manualFields} || ${sql.param(fields)}::text[]))`,
+					filedAt:
+						changes.reviewState === undefined ||
+						changes.reviewState === before.reviewState
+							? undefined
+							: changes.reviewState === "filed"
+								? new Date()
+								: null,
+					updatedAt: new Date(),
+				})
+				.where(and(eq(orders.ownerId, ownerId), eq(orders.id, before.id)))
+				.returning();
+			if (!after) throw new Error("NOT_FOUND");
+			await recomputeAllocations(tx, before.id);
+			await audit(
+				tx,
+				{ type: "user", id: ownerId },
+				"order.updated",
+				before.id,
+				{ fields },
+			);
+			await recordOrderChanges(tx, before, after);
+		}
+		return { updated: owned.length };
+	});
 }
 export async function updateOrderForOwner(
 	ownerId: string,
 	input: z.output<typeof orderUpdateInput>,
 ) {
-	const user = { id: ownerId };
-	await ownedOrder(user.id, input.id);
-	await assertOwnedEntity(user.id, input.entityId);
-	await assertOwnedRefs(
-		user.id,
-		input as { categoryId?: string | null; paymentMethodId?: string | null },
-	);
 	const { id, ...changes } = input;
-	const set: Partial<typeof orders.$inferInsert> = { updatedAt: new Date() };
-	for (const [key, value] of Object.entries(changes))
-		if (value !== undefined) (set as Record<string, unknown>)[key] = value;
-	if (changes.reviewState === "filed") set.filedAt = new Date();
-	const manualFields = manualDecisionFields(changes);
-	await db.transaction(async (tx) => {
-		await tx
-			.update(orders)
-			.set({ ...set, manualFields })
-			.where(and(eq(orders.id, id), eq(orders.ownerId, ownerId)));
-		await recomputeAllocations(tx, id);
-		await audit(tx, { type: "user", id: user.id }, "order.updated", id, {
-			fields: Object.keys(changes),
-		});
-	});
-	if (changes.reviewState === "filed")
-		void emitOrderEvent(user.id, id, "order.filed");
-	if (changes.entityId) void emitOrderEvent(user.id, id, "order.assigned");
+	const result = await editOrdersForOwner(ownerId, [id], changes);
+	if (!result.updated) throw new Error("NOT_FOUND");
 	return { ok: true };
 }
 
@@ -648,40 +677,8 @@ export async function bulkUpdateOrdersForOwner(
 	ownerId: string,
 	input: z.output<typeof bulkOrderUpdateInput>,
 ) {
-	const user = { id: ownerId };
-	await assertOwnedEntity(user.id, input.entityId);
-	await assertOwnedRefs(
-		user.id,
-		input as { categoryId?: string | null; paymentMethodId?: string | null },
-	);
-	const owned = await db
-		.select({ id: orders.id })
-		.from(orders)
-		.where(and(eq(orders.ownerId, user.id), inArray(orders.id, input.ids)));
-	const { ids: _ids, ...changes } = input;
-	const set: Partial<typeof orders.$inferInsert> = { updatedAt: new Date() };
-	for (const [key, value] of Object.entries(changes))
-		if (value !== undefined) (set as Record<string, unknown>)[key] = value;
-	if (changes.reviewState === "filed") set.filedAt = new Date();
-	const manualFields = manualDecisionFields(changes);
-	await db.transaction(async (tx) => {
-		for (const { id } of owned) {
-			await tx
-				.update(orders)
-				.set({ ...set, manualFields })
-				.where(and(eq(orders.id, id), eq(orders.ownerId, ownerId)));
-			await recomputeAllocations(tx, id);
-			await audit(tx, { type: "user", id: user.id }, "order.updated", id, {
-				fields: Object.keys(changes),
-			});
-		}
-	});
-	for (const { id } of owned) {
-		if (changes.reviewState === "filed")
-			void emitOrderEvent(user.id, id, "order.filed");
-		if (changes.entityId) void emitOrderEvent(user.id, id, "order.assigned");
-	}
-	return { updated: owned.length };
+	const { ids, ...changes } = input;
+	return editOrdersForOwner(ownerId, ids, changes);
 }
 
 export async function updateOrderItem(
