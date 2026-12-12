@@ -182,3 +182,7 @@ export const confirmExportReversed = createServerFn({ method: "POST" })
 export const getInsights = createServerFn({ method: "POST" })
 	.validator(insightsInput)
 	.handler(async ({ data }) => (await insightsModule()).getInsights(data));
+
+export const orderFunding = createServerFn({ method: "GET" })
+	.validator(idInput)
+	.handler(async ({ data }) => (await insightsModule()).orderFunding(data.id));

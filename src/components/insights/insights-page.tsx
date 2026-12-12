@@ -1,7 +1,7 @@
 import { IconAlertTriangle, IconFileX } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
 	ENTITY_STYLES,
 	formatDate,
@@ -25,10 +25,10 @@ import { errorMessage } from "#/components/captures/drawer";
 import { TaxSummary } from "#/components/money/tax-summary";
 import { ledgerKeys, useBootstrap } from "#/features/ledger/hooks";
 import { getInsights } from "#/features/ledger/ledger.functions";
-import { getInsightsSupplement } from "#/features/ledger/review-ui.functions";
 import { Chart } from "#/integrations/charts/Chart";
 import { cn } from "#/lib/utils";
 import { type BarRow, HBars, StackedColumns } from "./bars";
+import { ClosePanel } from "./close-panel";
 
 export const RANGE_PRESETS = [
 	"month",
@@ -111,7 +111,7 @@ function monthLabel(month: string, withYear: boolean) {
 }
 
 /** Orders without a currency are shown as USD (same default as formatMoney). */
-const cur = (currency: string | null) => currency ?? "USD";
+const cur = (currency: string | null) => currency ?? "XXX";
 
 function byCurrency<T extends { currency: string | null }>(
 	rows: T[],
@@ -175,30 +175,12 @@ export function InsightsPage({
 	const insights = useQuery({
 		queryKey: ledgerKeys.insights(input),
 		queryFn: () => getInsights({ data: input }),
-		placeholderData: (previous) => previous,
-	});
-	const supplement = useQuery({
-		queryKey: ledgerKeys.insights({ ...input, supplement: true }),
-		queryFn: () => getInsightsSupplement({ data: input }),
-		placeholderData: (previous) => previous,
 	});
 	const data = insights.data;
-	const extra = supplement.data;
 	const filtered = !!search.entity;
-
-	const spendTotals = useMemo(() => {
-		if (!data) return [];
-		return filtered
-			? (extra?.totals ?? []).map((row) => ({
-					currency: row.currency,
-					amountMinor: row.amountMinor,
-				}))
-			: data.totals.map((row) => ({
-					currency: cur(row.currency),
-					amountMinor: row.amountMinor,
-				}));
-	}, [data, extra, filtered]);
-
+	const spendTotals = (data?.totals ?? [])
+		.filter((r) => r.orders)
+		.map((r) => ({ currency: cur(r.currency), amountMinor: r.amountMinor }));
 	const currencies = [...spendTotals]
 		.sort((a, b) => b.amountMinor - a.amountMinor)
 		.map((row) => row.currency);
@@ -258,9 +240,7 @@ export function InsightsPage({
 			};
 		},
 	);
-	const sourceData = filtered
-		? (extra?.bySource ?? [])
-		: (data?.bySource ?? []);
+	const sourceData = data?.bySource ?? [];
 	const sourceRows: BarRow[] = byCurrency(sourceData, currency).map((row) => ({
 		key: row.source,
 		label: <StoreMark source={row.source} />,
@@ -313,27 +293,21 @@ export function InsightsPage({
 		.filter((row) => row.status === "pending")
 		.reduce((sum, row) => sum + row.count, 0);
 
-	const ordersCount = filtered
-		? (extra?.totals ?? []).reduce((sum, row) => sum + row.orders, 0)
-		: (data?.totals ?? []).reduce((sum, row) => sum + row.orders, 0);
+	const ordersCount = (data?.totals ?? []).reduce(
+		(sum, row) => sum + row.orders,
+		0,
+	);
 	const unassigned = (data?.totals ?? []).reduce(
 		(sum, row) => sum + row.unassigned,
 		0,
 	);
-	const missingCount = (extra?.totals ?? []).reduce(
-		(sum, row) => sum + row.missingInvoices,
-		0,
+	const missingList = data?.missingInvoices ?? [];
+	const missingCount = missingList.length;
+	const taxTotals = (data?.totals ?? []).flatMap((r) =>
+		r.taxMinor === null || r.orders === r.unknownTax
+			? []
+			: [{ currency: cur(r.currency), amountMinor: r.taxMinor }],
 	);
-	const missingList = (data?.missingInvoices ?? []).filter(
-		(row) => !filtered || row.entityId === search.entity,
-	);
-	const taxTotals = (data?.totals ?? [])
-		.filter((row) => row.taxMinor)
-		.map((row) => ({
-			currency: cur(row.currency),
-			amountMinor: row.taxMinor,
-		}));
-
 	return (
 		<div className="flex min-h-full flex-col">
 			<PageHeader
@@ -460,9 +434,9 @@ export function InsightsPage({
 							}
 						/>
 						<StatTile
-							label="Tax paid"
+							label="Captured tax"
 							value={<MoneyStack totals={taxTotals} />}
-							hint={filtered ? "all entities" : "on orders in range"}
+							hint={filtered ? "whole orders only" : "known tax in range"}
 						/>
 						<StatTile label="Orders" value={ordersCount} />
 						<StatTile
@@ -501,6 +475,7 @@ export function InsightsPage({
 						/>
 					</div>
 
+					<ClosePanel data={data} />
 					<Panel
 						title={`Monthly spend by entity · ${currency}`}
 						action={
@@ -639,7 +614,7 @@ export function InsightsPage({
 					</div>
 
 					<Panel
-						title={`Missing invoices (${missingList.length}${(data.missingInvoices.length ?? 0) >= 50 ? "+" : ""})`}
+						title={`Missing invoices (${missingList.length})`}
 						bodyClassName="p-0"
 						action={
 							<Link
@@ -647,13 +622,14 @@ export function InsightsPage({
 								search={{ missingInvoice: true }}
 								className="text-[11px] text-primary hover:underline"
 							>
-								All in Orders →
+								Whole ledger →
 							</Link>
 						}
 					>
 						{missingList.length === 0 ? (
 							<p className="p-3 text-xs text-muted-foreground">
-								Every assigned order in range has an invoice or receipt.
+								No outstanding evidence requests for assigned purchases in
+								range.
 							</p>
 						) : (
 							<>

@@ -528,7 +528,13 @@ export function toCsv(rows: Array<Array<string | number | null | undefined>>) {
 		.map((row) =>
 			row
 				.map((cell) => {
-					const text = cell == null ? "" : String(cell);
+					const raw = cell == null ? "" : String(cell);
+					const text =
+						typeof cell === "string" &&
+						/^\s*[=+@-]/.test(raw) &&
+						!/^-[0-9]+(?:\.[0-9]+)?$/.test(raw)
+							? `'${raw}`
+							: raw;
 					return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 				})
 				.join(","),

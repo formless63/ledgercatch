@@ -36,6 +36,7 @@ import { TaxHints } from "#/components/money/tax-hints";
 import { useBootstrap } from "#/features/ledger/hooks";
 import type { OrderDetail } from "#/features/ledger/ledger.server";
 import { cn } from "#/lib/utils";
+import { FundingSummary } from "../insights/close-panel";
 import { DocumentsPanel } from "./documents";
 import { useOrderDetail } from "./inspector";
 import { PaymentsSection } from "./payments-section";
@@ -360,6 +361,7 @@ function OrderDetailView({ detail }: { detail: OrderDetail }) {
 									}
 								/>
 							</Field>
+							<FundingSummary id={order.id} />
 							<PaymentSummary
 								paymentMethodId={order.paymentMethodId}
 								paymentHint={order.paymentHint}

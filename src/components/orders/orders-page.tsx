@@ -51,6 +51,7 @@ import {
 import { listOrders } from "#/features/ledger/ledger.functions";
 import type { OrderListRow } from "#/features/ledger/ledger.server";
 import type { ReviewChanges } from "#/features/ledger/review-input";
+import { minorToDecimal } from "#/features/money/fx";
 import { cn } from "#/lib/utils";
 import { STORE_IDS } from "#/shared/capture";
 import { ManualOrderDialog } from "./manual-order-dialog";
@@ -59,7 +60,6 @@ import {
 	categoryLabel,
 	downloadText,
 	errorMessage,
-	minorToDecimal,
 	paymentMethodLabel,
 	ReviewTag,
 	toCsv,
@@ -250,6 +250,16 @@ export function OrdersPage() {
 			const result = await listOrders({
 				data: { ...input, limit: 500, offset: 0 },
 			});
+			while (result.orders.length < result.total) {
+				const next = await listOrders({
+					data: { ...input, limit: 500, offset: result.orders.length },
+				});
+				if (!next.orders.length || next.total !== result.total)
+					throw new Error("Orders changed. Refresh and download again.");
+				result.orders.push(...next.orders);
+			}
+			if (new Set(result.orders.map((r) => r.id)).size !== result.total)
+				throw new Error("Orders changed. Refresh and download again.");
 			const header = [
 				"Order date",
 				"Store",
@@ -259,6 +269,7 @@ export function OrdersPage() {
 				"Review",
 				"Entity",
 				"Category",
+				"Source payment hint",
 				"Payment method",
 				"Paying entity",
 				"Currency",
@@ -291,17 +302,22 @@ export function OrdersPage() {
 					row.reviewState,
 					row.entityId ? (entityById.get(row.entityId)?.name ?? "") : "",
 					category ? categoryLabel(category) : "",
-					method ? paymentMethodLabel(method) : (row.paymentHint ?? ""),
+					row.paymentHint,
+					method ? paymentMethodLabel(method) : "",
 					payer?.name ?? "",
 					row.currency ?? "",
-					minorToDecimal(row.totalMinor),
-					minorToDecimal(row.taxMinor),
+					row.totalMinor == null || !row.currency
+						? ""
+						: minorToDecimal(row.totalMinor, row.currency),
+					row.taxMinor == null || !row.currency
+						? ""
+						: minorToDecimal(row.taxMinor, row.currency),
 					row.itemCount,
 					row.firstItemTitle ?? "",
 					row.allocations
 						.map(
 							(a) =>
-								`${entityById.get(a.entityId)?.name ?? "?"}: ${minorToDecimal(a.amountMinor)}`,
+								`${entityById.get(a.entityId)?.name ?? "?"}: ${a.currency} ${minorToDecimal(a.amountMinor, a.currency)} [${(a.categoryBreakdown ?? [{ categoryId: a.categoryId, amountMinor: a.amountMinor }]).map((c) => `${c.categoryId ? (categoryById.get(c.categoryId)?.name ?? "Unknown") : "Uncategorized"} ${minorToDecimal(c.amountMinor, a.currency)}`).join(", ")}]`,
 						)
 						.join("; "),
 					row.allocations
@@ -320,12 +336,7 @@ export function OrdersPage() {
 			);
 			return { count: result.orders.length, total: result.total };
 		},
-		onSuccess: ({ count, total: all }) =>
-			toast.success(
-				count < all
-					? `Exported ${count} of ${all} orders (CSV is capped at 500 — narrow the filter)`
-					: `Exported ${count} orders`,
-			),
+		onSuccess: ({ count }) => toast.success(`Exported ${count} orders`),
 		onError: (error) => toast.error(errorMessage(error)),
 	});
 
@@ -378,7 +389,7 @@ export function OrdersPage() {
 					<Button
 						onClick={() => csv.mutate()}
 						disabled={csv.isPending || total === 0}
-						title="Download the current filter as CSV (up to 500 rows)"
+						title="Download the current filter as CSV"
 					>
 						<IconTableExport />
 						{csv.isPending ? "Exporting…" : "CSV"}

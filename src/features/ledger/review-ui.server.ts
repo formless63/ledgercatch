@@ -2,18 +2,7 @@
  * Read models for the Reimbursements, Insights and Captures pages that the
  * core ledger module does not provide. Owner-scoped like everything else.
  */
-import {
-	and,
-	asc,
-	count,
-	desc,
-	eq,
-	gte,
-	inArray,
-	lte,
-	type SQL,
-	sql,
-} from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { db } from "#/db";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
@@ -61,7 +50,24 @@ export async function getClaimStatsForOwner(ownerId: string) {
 		.innerJoin(claims, eq(claims.id, allocations.claimId))
 		.where(and(eq(orders.ownerId, user.id), eq(claims.ownerId, user.id)))
 		.groupBy(allocations.claimId);
-	return rows.flatMap((row) =>
+	const frozen = await db
+		.select({
+			claimId: claimLines.claimId,
+			lines: count(),
+			missingInvoices:
+				sql<number>`count(*) filter (where ${missingEvidenceForOrder(ownerId)})`.mapWith(
+					Number,
+				),
+		})
+		.from(claimLines)
+		.innerJoin(orders, eq(orders.id, claimLines.orderId))
+		.where(and(eq(claimLines.ownerId, ownerId), eq(orders.ownerId, ownerId)))
+		.groupBy(claimLines.claimId);
+	const frozenIds = new Set(frozen.map((r) => r.claimId));
+	return [
+		...frozen,
+		...rows.filter((row) => !row.claimId || !frozenIds.has(row.claimId)),
+	].flatMap((row) =>
 		row.claimId
 			? [
 					{
@@ -226,55 +232,8 @@ export async function getInsightsSupplementForOwner(
 	ownerId: string,
 	input: z.output<typeof insightsInput>,
 ) {
-	const user = { id: ownerId };
-	const to = input.to ?? new Date().toISOString().slice(0, 10);
-	const from =
-		input.from ??
-		new Date(new Date(to).getTime() - 365 * 86_400_000)
-			.toISOString()
-			.slice(0, 10);
-	const where: SQL[] = [
-		eq(orders.ownerId, user.id),
-		gte(orders.orderDate, from),
-		lte(orders.orderDate, to),
-		sql`${orders.reviewState} <> 'ignored'`,
-		sql`${orders.status} <> 'cancelled'`,
-	];
-	if (input.entityId) where.push(eq(allocations.entityId, input.entityId));
-	const missingInvoice = sql`not exists (select 1 from ${documents} d where (d.order_id = "orders"."id" or exists (select 1 from document_links l where l.document_id = d.id and l.order_id = "orders"."id")) and d.kind in ('invoice','receipt'))`;
-	const [bySource, totals] = await Promise.all([
-		db
-			.select({
-				source: orders.source,
-				currency: allocations.currency,
-				amountMinor:
-					sql<number>`coalesce(sum(${allocations.amountMinor}), 0)::bigint`.mapWith(
-						Number,
-					),
-				orders: sql<number>`count(distinct ${orders.id})`.mapWith(Number),
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.where(and(...where))
-			.groupBy(orders.source, allocations.currency),
-		db
-			.select({
-				currency: allocations.currency,
-				amountMinor:
-					sql<number>`coalesce(sum(${allocations.amountMinor}), 0)::bigint`.mapWith(
-						Number,
-					),
-				orders: sql<number>`count(distinct ${orders.id})`.mapWith(Number),
-				missingInvoices:
-					sql<number>`count(distinct ${orders.id}) filter (where ${missingInvoice})`.mapWith(
-						Number,
-					),
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.where(and(...where))
-			.groupBy(allocations.currency),
-	]);
+	const { getInsightsForOwner } = await import("./insights.server");
+	const { bySource, totals } = await getInsightsForOwner(ownerId, input);
 	return { bySource, totals };
 }
 
