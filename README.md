@@ -67,4 +67,4 @@ Set `APP_NAME`, `VITE_APP_NAME` and `EXT_APP_NAME` to customize display names. B
 
 External store/accounting services and store publication require operator validation; local fakes are not external certification. Chrome is the packaged extension target. Linux amd64 is the initial container verification target; arm64 is not advertised. Custom HTTP import supports bounded JSON OpenAPI 3.0/3.1 with inline schemas, explicit flat mappings and provider-confirmed idempotency. It does not infer accounting semantics.
 
-Licensed under [MIT](LICENSE). The intended public destination is `formless63/ledgercatch`; repository creation and publication are separate owner-authorized steps. Dependency notices are recorded separately. See [Release preparation](docs/RELEASING.md).
+Licensed under [MIT](LICENSE). Dependency notices are recorded separately. See [Release preparation](docs/RELEASING.md).

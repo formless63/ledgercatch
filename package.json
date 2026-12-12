@@ -146,10 +146,6 @@
   },
   "version": "0.1.0",
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/formless63/ledgercatch.git"
-  },
   "overrides": {
     "seroval": "1.6.12",
     "shell-quote": "1.12.0",
