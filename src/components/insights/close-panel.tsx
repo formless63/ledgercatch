@@ -46,6 +46,8 @@ function snapshot(r: Row) {
 		...r.claims.map(
 			(c) =>
 				"Claim " +
+				c.status +
+				" " +
 				c.id +
 				" " +
 				money(c.amountMinor, c.currency) +
@@ -56,7 +58,12 @@ function snapshot(r: Row) {
 				"Export " +
 				c.id +
 				" " +
-				(c.posted ? money(c.amountMinor, c.currency) : "unconfirmed") +
+				(c.reviewed
+					? "reversal or no posting confirmed"
+					: c.posted
+						? money(c.amountMinor, c.currency)
+						: "unconfirmed") +
+				(c.incomplete ? " · pending verification" : "") +
 				(c.changed ? " · changed" : ""),
 		),
 	].join(" / ");
@@ -105,7 +112,11 @@ export function FundingSummary({ id }: { id: string }) {
 		</div>
 	);
 }
-function OrderLinks({ items }: { items: { id: string; text?: string }[] }) {
+function OrderLinks({
+	items,
+}: {
+	items: { id: string; text?: string; key?: string }[];
+}) {
 	return (
 		<details>
 			<summary>{items.length} orders</summary>
@@ -113,7 +124,7 @@ function OrderLinks({ items }: { items: { id: string; text?: string }[] }) {
 				{items.map((i) => (
 					<Link
 						className="block text-primary hover:underline"
-						key={i.id}
+						key={i.key ?? i.id}
 						to="/app/orders/$orderId"
 						params={{ orderId: i.id }}
 					>
@@ -180,7 +191,7 @@ function Drilldown({
 										</td>
 									))}
 									<td>{r.proof || (r.missing ? "Missing" : "—")}</td>
-									<td>{r.verified ? "Mapped" : "—"}</td>
+									<td>{r.mapped ? "Mapped" : "—"}</td>
 									<td className="max-w-xs whitespace-normal break-words p-1">
 										{snapshot(r)}
 									</td>
@@ -357,6 +368,7 @@ export function ClosePanel({ data }: { data: Report }) {
 							<OrderLinks
 								items={w.tasks.map((t) => ({
 									id: t.id,
+									key: t.requestId,
 									text: `${t.status} · ${t.fields?.join(", ") || "no fields"}`,
 								}))}
 							/>
