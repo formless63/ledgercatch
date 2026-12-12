@@ -3,7 +3,7 @@
  * over SourceModule: forms are generated from configFields/secretFields,
  * secrets are write-only (encrypted at rest), push tokens are shown once.
  */
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { db } from "#/db";
 import { env } from "#/env";
 import {
@@ -148,7 +148,11 @@ function publicRow(row: IngressSourceRow) {
 		config: (config ?? {}) as ConfigValues,
 		hasSecret: Boolean(secretCiphertext),
 		hasPushToken: Boolean(pushTokenHash),
-		cursorSummary: cursor ? JSON.stringify(cursor).slice(0, 200) : null,
+		cursorSummary: cursor
+			? JSON.stringify(cursor, (key, value) =>
+					key === "pending" && Array.isArray(value) ? value.length : value,
+				).slice(0, 200)
+			: null,
 	};
 }
 export type SourceRow = ReturnType<typeof publicRow>;
@@ -186,6 +190,10 @@ export async function createSourceForOwner(
 ) {
 	const meta = await kindMeta(input.kind);
 	const config = coerceValues(meta.configFields, input.config, true);
+	if (input.kind === "imap") {
+		const { imapConfigSchema } = await import("./sources/imap.server");
+		imapConfigSchema.parse(config);
+	}
 	const secret = coerceValues(meta.secretFields, input.secret, true);
 	let secretCiphertext: string | null = null;
 	if (meta.secretFields.length) {
@@ -260,6 +268,17 @@ export async function updateSourceForOwner(
 			patch.secretCiphertext = encryptSecret(merged);
 		}
 	}
+	if (row.kind === "imap") {
+		const { imapConfigSchema, updatedImapCursor } = await import(
+			"./sources/imap.server"
+		);
+		patch.cursor = updatedImapCursor(
+			row,
+			imapConfigSchema.parse(patch.config ?? row.config),
+			Boolean(patch.secretCiphertext),
+			(patch.enabled ?? row.enabled) === "on",
+		);
+	}
 	// Connection settings changed → previous test result no longer applies.
 	if ((patch.config || patch.secretCiphertext) && !meta.push) {
 		patch.status = "untested";
@@ -269,10 +288,21 @@ export async function updateSourceForOwner(
 		.update(ingressSources)
 		.set(patch)
 		.where(
-			and(eq(ingressSources.id, row.id), eq(ingressSources.ownerId, ownerId)),
+			and(
+				eq(ingressSources.id, row.id),
+				eq(ingressSources.ownerId, ownerId),
+				row.kind === "imap"
+					? and(
+							eq(ingressSources.config, row.config),
+							row.cursor
+								? eq(ingressSources.cursor, row.cursor)
+								: isNull(ingressSources.cursor),
+						)
+					: undefined,
+			),
 		)
 		.returning();
-	if (!updated) throw new Error("NOT_FOUND");
+	if (!updated) throw new Error("Source changed. Reload before saving.");
 	return publicRow(updated);
 }
 
@@ -312,7 +342,9 @@ export async function testSourceForOwner(ownerId: string, id: string) {
 			lastError: result.ok ? null : result.message.slice(0, 2000),
 			updatedAt: new Date(),
 		})
-		.where(eq(ingressSources.id, row.id));
+		.where(
+			and(eq(ingressSources.id, row.id), eq(ingressSources.ownerId, ownerId)),
+		);
 	return result;
 }
 
@@ -327,7 +359,7 @@ export async function pollSourceNowForOwner(ownerId: string, id: string) {
 			ok: false,
 			message: "Push sources receive email via the webhook; nothing to poll.",
 		};
-	const result = await pollSource(row.id);
+	const result = await pollSource(row.id, ownerId);
 	if ("failed" in result) return { ok: false, message: String(result.failed) };
 	if ("skipped" in result)
 		return { ok: false, message: String(result.skipped) };
@@ -346,7 +378,9 @@ export async function rotatePushTokenForOwner(ownerId: string, id: string) {
 	await db
 		.update(ingressSources)
 		.set({ pushTokenHash: push.hash, updatedAt: new Date() })
-		.where(eq(ingressSources.id, row.id));
+		.where(
+			and(eq(ingressSources.id, row.id), eq(ingressSources.ownerId, ownerId)),
+		);
 	return { token: push.token, webhookUrl: webhookUrl(push.token) };
 }
 

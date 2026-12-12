@@ -3,14 +3,14 @@
  * captures (ingestRawEmail). Point it at a dedicated folder/label (e.g. a
  * Gmail label filled by a filter) or a whole inbox with a sender allowlist.
  *
- * Cursor: { uidValidity, lastUid, failedUid?, failedAttempts? }. Leave an
+ * Store cleanup candidates only after a complete ingest. Leave an
  * uncommitted message unread and retry its UID on the next poll.
  */
 import { ImapFlow } from "imapflow";
 import { z } from "zod";
 import { decryptSecret } from "#/features/connectors/crypto.server";
 import { emailDomain } from "#/features/parsing/email/detect";
-import { ingestRawEmail } from "../email/ingest.server";
+import { EmailIdentityConflict, ingestRawEmail } from "../email/ingest.server";
 import { MAX_EMAIL_BYTES } from "../email/mime.server";
 import type { IngressSourceRow, SourceModule } from "../types";
 
@@ -25,21 +25,26 @@ const optionalText = z.preprocess(
 	z.string().trim().max(500).optional(),
 );
 
-export const imapConfigSchema = z.object({
-	host: z.string().trim().min(1).max(255),
-	port: z.coerce.number().int().min(1).max(65535).default(993),
-	tls: boolish.default(true),
-	mailbox: z.preprocess(
-		(v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
-		z.string().trim().max(500).default("INBOX"),
-	),
-	markSeen: boolish.default(false),
-	moveTo: optionalText,
-	/** Comma/space separated sender domains; empty = accept everything. */
-	onlyFrom: optionalText,
-	/** First run only: import messages from the last N days. */
-	backfillDays: z.coerce.number().int().min(0).max(3650).default(30),
-});
+export const imapConfigSchema = z
+	.object({
+		host: z.string().trim().min(1).max(255),
+		port: z.coerce.number().int().min(1).max(65535).default(993),
+		tls: boolish.default(true),
+		mailbox: z.preprocess(
+			(v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+			z.string().trim().max(500).default("INBOX"),
+		),
+		markSeen: boolish.default(false),
+		deleteAfterImport: boolish.default(false),
+		moveTo: optionalText,
+		/** Comma/space separated sender domains; empty = accept everything. */
+		onlyFrom: optionalText,
+		/** First run only: import messages from the last N days. */
+		backfillDays: z.coerce.number().int().min(0).max(3650).default(30),
+	})
+	.refine((config) => !(config.deleteAfterImport && config.moveTo), {
+		message: "Choose either move or delete after import.",
+	});
 export type ImapConfig = z.output<typeof imapConfigSchema>;
 
 export const imapSecretSchema = z.object({
@@ -47,12 +52,41 @@ export const imapSecretSchema = z.object({
 	password: z.string().min(1).max(2000),
 });
 
-type ImapCursor = {
+export type CleanupCandidate = { captureId: string; uid: number };
+export type ImapCursor = {
+	mailboxVersion?: string;
+	deleteFromUid?: number;
+	pending?: CleanupCandidate[];
 	uidValidity?: string;
 	lastUid?: number;
 	failedUid?: number;
 	failedAttempts?: number;
 };
+
+/** Changing connections invalidates old UIDs, even if UIDVALIDITY happens to match. */
+export function updatedImapCursor(
+	source: IngressSourceRow,
+	config: ImapConfig,
+	credentialsChanged: boolean,
+	enabled: boolean,
+) {
+	const previous = imapConfigSchema.safeParse(source.config).data;
+	if (
+		credentialsChanged ||
+		!previous ||
+		config.host !== previous.host ||
+		config.port !== previous.port ||
+		config.tls !== previous.tls ||
+		config.mailbox !== previous.mailbox
+	)
+		return { mailboxVersion: crypto.randomUUID() };
+	if (config.deleteAfterImport !== previous.deleteAfterImport || !enabled) {
+		const { pending, deleteFromUid, ...progress } = (source.cursor ??
+			{}) as ImapCursor;
+		return progress;
+	}
+	return undefined;
+}
 
 function loadSource(source: IngressSourceRow) {
 	const config = imapConfigSchema.parse(source.config ?? {});
@@ -80,19 +114,20 @@ function client(config: ImapConfig, secret: z.output<typeof imapSecretSchema>) {
 function friendlyError(error: unknown): Error {
 	const e = error as {
 		authenticationFailed?: boolean;
-		responseText?: string;
+
 		code?: string;
-		message?: string;
 	};
 	if (e?.authenticationFailed)
 		return new Error(
-			`Authentication failed${e.responseText ? `: ${e.responseText}` : ""} (Gmail/Outlook need an app password)`,
+			"Authentication failed (Gmail/Outlook need an app password)",
 		);
 	if (e?.code === "ENOTFOUND") return new Error("IMAP host not found");
 	if (e?.code === "ECONNREFUSED") return new Error("Connection refused");
 	if (e?.code === "ETIMEDOUT" || e?.code === "CONNECT_TIMEOUT")
 		return new Error("Connection timed out");
-	return new Error(e?.responseText || e?.message || String(error));
+	return new Error(
+		"IMAP request failed. Check connection and folder settings.",
+	);
 }
 
 export function allowedSender(
@@ -109,7 +144,7 @@ export function allowedSender(
 	return domains.some((d) => domain === d || domain.endsWith(`.${d}`));
 }
 
-async function connected<T>(
+export async function connected<T>(
 	source: IngressSourceRow,
 	work: (imap: ImapFlow, config: ImapConfig) => Promise<T>,
 ): Promise<T> {
@@ -141,6 +176,37 @@ async function pollImap(source: IngressSourceRow) {
 			const uidValidity = String(mailbox.uidValidity);
 			const sameMailbox = prev.uidValidity === uidValidity;
 			const lastUid = sameMailbox ? (prev.lastUid ?? 0) : 0;
+			const mailboxVersion =
+				prev.uidValidity && !sameMailbox
+					? crypto.randomUUID()
+					: prev.mailboxVersion;
+			// Establish a boundary from the server before searching. Even a multi-poll
+			// backfill must never qualify messages present when this option was enabled.
+			const deleteFromUid = config.deleteAfterImport
+				? (sameMailbox && prev.deleteFromUid) ||
+					(Number.isInteger(mailbox.uidNext) && mailbox.uidNext > 0
+						? mailbox.uidNext
+						: undefined)
+				: undefined;
+			const pending: CleanupCandidate[] = [];
+			let deleted = 0;
+			let retained = 0;
+			if (deleteFromUid && sameMailbox && prev.pending?.length) {
+				const { cleanupMailboxMessageForOwner } = await import(
+					"../email/mailbox.server"
+				);
+				pending.push(...prev.pending.slice(MAX_PER_POLL));
+				for (const entry of prev.pending.slice(0, MAX_PER_POLL)) {
+					const outcome = await cleanupMailboxMessageForOwner(
+						source,
+						imap,
+						entry,
+					).catch(() => "retry");
+					if (outcome === "deleted") deleted++;
+					else if (outcome === "retry") pending.push(entry);
+					else retained++;
+				}
+			}
 
 			let uids: number[];
 			if (!sameMailbox || !prev.lastUid) {
@@ -160,30 +226,25 @@ async function pollImap(source: IngressSourceRow) {
 				uids = (found || []).filter((uid) => uid > lastUid);
 			}
 			uids.sort((a, b) => a - b);
-			const pending = uids.length;
+			const foundCount = uids.length;
 			uids = uids.slice(0, MAX_PER_POLL);
-			if (uids.length === 0)
-				return {
-					cursor: { uidValidity, lastUid } satisfies ImapCursor,
-					created: 0,
-					summary: `${config.mailbox}: no new messages`,
-				};
-
 			const meta = new Map<number, { size?: number; from?: string }>();
-			for await (const msg of imap.fetch(
-				uids.join(","),
-				{ uid: true, size: true, envelope: true },
-				{ uid: true },
-			))
-				meta.set(msg.uid, {
-					size: msg.size,
-					from: msg.envelope?.from?.[0]?.address,
-				});
+			if (uids.length)
+				for await (const msg of imap.fetch(
+					uids.join(","),
+					{ uid: true, size: true, envelope: true },
+					{ uid: true },
+				))
+					meta.set(msg.uid, {
+						size: msg.size,
+						from: msg.envelope?.from?.[0]?.address,
+					});
 
 			let cursorUid = lastUid;
 			let created = 0;
 			let duplicates = 0;
 			let skipped = 0;
+			let conflicts = 0;
 			let failure: { uid: number; message: string } | undefined;
 			let failedAttempts = 0;
 			for (const uid of uids) {
@@ -203,18 +264,34 @@ async function pollImap(source: IngressSourceRow) {
 				try {
 					const full = await imap.fetchOne(
 						String(uid),
-						{ source: true },
+						{ source: true, uid: true },
 						{ uid: true },
 					);
-					if (!full || !full.source) throw new Error("message vanished");
+					if (!full || !full.source || full.uid !== uid)
+						throw new Error("message vanished");
 					const result = await ingestRawEmail(
 						source.ownerId,
 						new Uint8Array(full.source),
-						{ via: "imap", sourceId: source.id, mailbox: config.mailbox, uid },
+						{
+							via: "imap",
+							sourceId: source.id,
+							mailbox: config.mailbox,
+							uid,
+							uidValidity,
+							mailboxVersion,
+						},
 					);
-					if (result.created) created++;
-					else duplicates++;
-				} catch {
+					if (result.created) {
+						created++;
+						if (deleteFromUid && uid >= deleteFromUid)
+							pending.push({ captureId: result.captureId, uid });
+					} else duplicates++;
+				} catch (error) {
+					if (error instanceof EmailIdentityConflict) {
+						conflicts++;
+						cursorUid = uid;
+						continue;
+					}
 					failure = { uid, message: "Message not stored. Retrying next poll." };
 					failedAttempts =
 						prev.failedUid === uid ? (prev.failedAttempts ?? 0) + 1 : 1;
@@ -225,7 +302,10 @@ async function pollImap(source: IngressSourceRow) {
 					await imap
 						.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true })
 						.catch(() => false);
-				if (config.moveTo)
+				if (
+					config.moveTo &&
+					(imap.capabilities.has("MOVE") || imap.capabilities.has("UIDPLUS"))
+				)
 					await imap
 						.messageMove(String(uid), config.moveTo, { uid: true })
 						.catch(() => false);
@@ -234,7 +314,18 @@ async function pollImap(source: IngressSourceRow) {
 				`${config.mailbox}: ${created} new`,
 				duplicates ? `${duplicates} already imported` : "",
 				skipped ? `${skipped} skipped` : "",
-				pending > uids.length ? `${pending - uids.length} more queued` : "",
+				conflicts
+					? `${conflicts} conflicting Message-ID(s) left on server`
+					: "",
+				deleted ? `${deleted} removed from IMAP` : "",
+				retained ? `${retained} kept on IMAP` : "",
+				pending.length ? `${pending.length} awaiting cleanup` : "",
+				config.deleteAfterImport && !imap.capabilities.has("UIDPLUS")
+					? "Cleanup unavailable without UIDPLUS"
+					: "",
+				foundCount > uids.length
+					? `${foundCount - uids.length} more queued`
+					: "",
 				failure
 					? `UID ${failure.uid} failed (attempt ${failedAttempts}): ${failure.message}`
 					: "",
@@ -243,6 +334,9 @@ async function pollImap(source: IngressSourceRow) {
 				cursor: {
 					uidValidity,
 					lastUid: cursorUid,
+					mailboxVersion,
+					deleteFromUid,
+					...(pending.length ? { pending } : {}),
 					...(failure ? { failedUid: failure.uid, failedAttempts } : {}),
 				} satisfies ImapCursor,
 				created,
@@ -298,6 +392,12 @@ export const imapSource: SourceModule = {
 			type: "checkbox",
 		},
 		{
+			key: "deleteAfterImport",
+			label: "Delete from IMAP after successful import",
+			type: "checkbox",
+			help: "Only messages arriving after the first poll with this enabled. A later poll removes verified imports from the server and keeps the local copy. Requires UIDPLUS. Leave move-to empty.",
+		},
+		{
 			key: "moveTo",
 			label: "Move imported messages to folder",
 			type: "text",
@@ -327,6 +427,20 @@ export const imapSource: SourceModule = {
 					return {
 						ok: false,
 						message: `Mailbox “${config.mailbox}” not found`,
+					};
+				if (config.deleteAfterImport && !imap.capabilities.has("UIDPLUS"))
+					return {
+						ok: false,
+						message: "Connected, but safe deletion requires UIDPLUS.",
+					};
+				if (
+					config.moveTo &&
+					!imap.capabilities.has("MOVE") &&
+					!imap.capabilities.has("UIDPLUS")
+				)
+					return {
+						ok: false,
+						message: "Connected, but safe moves require MOVE or UIDPLUS.",
 					};
 				if (config.moveTo) {
 					const folders = await imap.list();

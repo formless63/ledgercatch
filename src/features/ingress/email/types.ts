@@ -13,6 +13,8 @@ export type EmailCaptureBody = {
 	/** Null when larger than 1 MB — captures.body_text always has the HTML. */
 	html: string | null;
 	text: string | null;
+	/** Non-decorative MIME parts we could not preserve separately. */
+	skippedAttachments?: number;
 	attachments: Array<{
 		documentId: string;
 		fileName: string;
@@ -30,5 +32,7 @@ export type EmailCaptureBody = {
 		sourceId?: string;
 		mailbox?: string;
 		uid?: number;
+		uidValidity?: string;
+		mailboxVersion?: string;
 	};
 };

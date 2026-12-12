@@ -20,12 +20,9 @@ import {
 } from "./mime.server";
 import type { EmailCaptureBody } from "./types";
 
-export type EmailChannelMeta = {
-	via: "imap" | "webhook" | "upload";
-	sourceId?: string;
-	mailbox?: string;
-	uid?: number;
-};
+export type EmailChannelMeta = EmailCaptureBody["channel"];
+
+export class EmailIdentityConflict extends Error {}
 
 export type IngestEmailResult = {
 	captureId: string;
@@ -133,6 +130,10 @@ export async function ingestRawEmail(
 			mime.html && mime.html.length <= MAX_JSON_HTML_CHARS ? mime.html : null,
 		text: mime.text ?? null,
 		attachments: attachmentDocs,
+		skippedAttachments:
+			mime.attachments.filter(
+				(a) => !(a.inline && a.contentType.startsWith("image/")),
+			).length - attachmentDocs.length,
 		forwarded: mime.forwarded ?? null,
 		channel: channelMeta,
 	};
@@ -178,6 +179,11 @@ export async function ingestRawEmail(
 				.where(owned)
 				.for("update");
 			if (!row) throw new Error("Email capture is missing");
+			// A reused Message-ID does not prove two originals or their parts match.
+			if (row.documentId && row.documentId !== emlDocumentId)
+				throw new EmailIdentityConflict(
+					"Message-ID already belongs to another email",
+				);
 			const restored = await loadCaptureBody(row);
 			const previous = restored.bodyJson as EmailCaptureBody | null;
 			const saved = previous?.attachments ?? [];

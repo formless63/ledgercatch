@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { db } from "#/db";
 import { sendJob } from "#/integrations/jobs/client.server";
 import { ingressSources } from "./schema";
@@ -29,14 +29,28 @@ export async function enqueueDuePolls() {
 	return { queued };
 }
 
-export async function pollSource(sourceId: string) {
+export async function pollSource(sourceId: string, ownerId?: string) {
 	const [source] = await db
 		.select()
 		.from(ingressSources)
 		.where(
-			and(eq(ingressSources.id, sourceId), eq(ingressSources.enabled, "on")),
+			and(
+				eq(ingressSources.id, sourceId),
+				eq(ingressSources.enabled, "on"),
+				ownerId ? eq(ingressSources.ownerId, ownerId) : undefined,
+			),
 		);
 	if (!source) return { skipped: "missing or disabled" };
+	// A concurrent edit, disable, or newer poll invalidates this snapshot.
+	const unchanged = and(
+		eq(ingressSources.id, sourceId),
+		eq(ingressSources.ownerId, source.ownerId),
+		eq(ingressSources.enabled, "on"),
+		eq(ingressSources.config, source.config),
+		source.cursor
+			? eq(ingressSources.cursor, source.cursor)
+			: isNull(ingressSources.cursor),
+	);
 	const module = await getSourceModule(source.kind);
 	if (!module) return { skipped: "push-only source" };
 	try {
@@ -50,7 +64,7 @@ export async function pollSource(sourceId: string) {
 				...(result.cursor ? { cursor: result.cursor } : {}),
 				updatedAt: new Date(),
 			})
-			.where(eq(ingressSources.id, sourceId));
+			.where(unchanged);
 		return { created: result.created, summary: result.summary };
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -61,7 +75,7 @@ export async function pollSource(sourceId: string) {
 				lastError: message.slice(0, 2000),
 				lastRunAt: new Date(),
 			})
-			.where(eq(ingressSources.id, sourceId));
+			.where(unchanged);
 		return { failed: message };
 	}
 }
