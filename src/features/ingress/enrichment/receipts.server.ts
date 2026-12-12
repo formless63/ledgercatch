@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { evidenceCountForOrder } from "#/features/ledger/attachment-scope";
 import type { Tx } from "#/features/ledger/orders.server";
 import { captures, orderCaptures, orders } from "#/features/ledger/schema";
 import { enrichmentTasks as tasks } from "../schema";
@@ -13,7 +14,7 @@ export async function gapsForOwner(tx: Tx, ownerId: string, orderId: string) {
 			hasPayment: sql<boolean>`("orders"."payment_hint" is not null or "orders"."payment_method_id" is not null)`,
 			itemCount: sql<number>`(select count(*)::int from order_items i where i.order_id="orders"."id")`,
 			itemsWithoutPrice: sql<number>`(select count(*)::int from order_items i where i.order_id="orders"."id" and unit_price_minor is null and total_minor is null)`,
-			hasInvoice: sql<boolean>`exists(select 1 from documents d where d.owner_id=${ownerId} and d.order_id="orders"."id" and d.kind in ('receipt','invoice'))`,
+			hasInvoice: sql<boolean>`${evidenceCountForOrder(ownerId)}>0`,
 		})
 		.from(orders)
 		.where(and(eq(orders.ownerId, ownerId), eq(orders.id, orderId)));

@@ -297,7 +297,16 @@ function OrderDetailView({ detail }: { detail: OrderDetail }) {
 							<TotalsBreakdown detail={detail} />
 						</Panel>
 					</div>
-					<DocumentsPanel orderId={order.id} documents={detail.documents} />
+					<DocumentsPanel
+						key={order.id}
+						order={order}
+						unavailable={detail.unavailable}
+						hasPage={detail.captures.some(
+							(c) => c.kind === "html_snapshot" || c.kind === "page_text",
+						)}
+						orderId={order.id}
+						documents={detail.documents}
+					/>
 					<RefundsSection detail={detail} />
 					<Panel title="Exports">
 						<ExportsSection detail={detail} />

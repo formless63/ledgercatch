@@ -7,11 +7,11 @@
  *     (job `enrichment.provider`, see provider.server.ts).
  * Runs inside the capture-processing transaction.
  */
-import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, count, desc, eq, isNull, sql } from "drizzle-orm";
+import { missingEvidenceForOrder } from "#/features/ledger/attachment-scope";
 import type { Tx } from "#/features/ledger/orders.server";
 import {
 	captures,
-	documents,
 	orderCaptures,
 	orderItems,
 	orders,
@@ -59,6 +59,7 @@ async function upsertTask(
 		.from(enrichmentTasks)
 		.where(
 			and(
+				eq(enrichmentTasks.ownerId, input.ownerId),
 				eq(enrichmentTasks.orderId, input.orderId),
 				eq(enrichmentTasks.kind, input.kind),
 			),
@@ -81,7 +82,13 @@ async function upsertTask(
 			claimedAt: null,
 			finishedAt: null,
 		})
-		.where(eq(enrichmentTasks.id, existing.id));
+		.where(
+			and(
+				eq(enrichmentTasks.ownerId, input.ownerId),
+				eq(enrichmentTasks.id, existing.id),
+				eq(enrichmentTasks.status, existing.status),
+			),
+		);
 	return existing.id;
 }
 
@@ -108,6 +115,7 @@ export async function maybeQueueEnrichment(
 			taxMinor: orders.taxMinor,
 			paymentHint: orders.paymentHint,
 			paymentMethodId: orders.paymentMethodId,
+			needsProof: sql<boolean>`${missingEvidenceForOrder(ownerId)}`,
 		})
 		.from(orders)
 		.where(and(eq(orders.id, orderId), eq(orders.ownerId, ownerId)));
@@ -139,24 +147,13 @@ export async function maybeQueueEnrichment(
 				isNull(orderItems.totalMinor),
 			),
 		);
-	const [invoice] = await tx
-		.select({ id: documents.id })
-		.from(documents)
-		.where(
-			and(
-				eq(documents.orderId, orderId),
-				inArray(documents.kind, ["invoice", "receipt"]),
-			),
-		)
-		.limit(1);
-
 	const missing = missingParts({
 		itemCount: itemStats?.total ?? 0,
 		itemsWithoutPrice: unpricedRow?.n ?? 0,
 		totalMinor: order.totalMinor,
 		taxMinor: order.taxMinor,
 		hasPayment: Boolean(order.paymentHint || order.paymentMethodId),
-		hasInvoice: Boolean(invoice),
+		hasInvoice: !order.needsProof,
 	});
 	if (missing.length === 0) return;
 

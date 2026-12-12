@@ -28,9 +28,10 @@ import {
 	orderLookupRequestSchema,
 	orderLookupResponseSchema,
 } from "#/shared/capture";
+import { evidenceCountForOrder } from "./attachment-scope";
 import { ingestCapture } from "./captures.server";
 import { storeUploadedDocument } from "./documents.server";
-import { documents, orders } from "./schema";
+import { orderAliases, orders } from "./schema";
 
 const MAX_CAPTURE_BODY = 12 * 1024 * 1024;
 
@@ -248,43 +249,48 @@ export async function lookupOrdersApi(request: Request) {
 		const principal = await requireApiKey(request, { orders: ["read"] });
 		const body = await readJson(request, orderLookupRequestSchema, 64 * 1024);
 		const ids = [...new Set(body.externalOrderIds)];
-		const rows = ids.length
-			? await db
-					.select({ id: orders.id, externalOrderId: orders.externalOrderId })
-					.from(orders)
-					.where(
-						and(
-							eq(orders.ownerId, principal.userId),
-							eq(orders.source, body.source),
-							inArray(orders.externalOrderId, ids),
+		const ownerId = principal.userId;
+		const [direct, aliases] = ids.length
+			? await Promise.all([
+					db
+						.select({
+							id: orders.id,
+							externalOrderId: orders.externalOrderId,
+							proof: evidenceCountForOrder(ownerId),
+						})
+						.from(orders)
+						.where(
+							and(
+								eq(orders.ownerId, ownerId),
+								eq(orders.source, body.source),
+								inArray(orders.externalOrderId, ids),
+							),
 						),
-					)
-			: [];
-		const withInvoice = rows.length
-			? new Set(
-					(
-						await db
-							.select({ orderId: documents.orderId })
-							.from(documents)
-							.where(
-								and(
-									eq(documents.ownerId, principal.userId),
-									inArray(
-										documents.orderId,
-										rows.map((row) => row.id),
-									),
-									inArray(documents.kind, ["invoice", "receipt"]),
-								),
-							)
-					).map((row) => row.orderId),
-				)
-			: new Set<string | null>();
+					db
+						.select({
+							id: orders.id,
+							externalOrderId: orderAliases.externalOrderId,
+							proof: evidenceCountForOrder(ownerId),
+						})
+						.from(orderAliases)
+						.innerJoin(orders, eq(orders.id, orderAliases.orderId))
+						.where(
+							and(
+								eq(orders.ownerId, ownerId),
+								eq(orderAliases.ownerId, ownerId),
+								eq(orderAliases.source, body.source),
+								inArray(orderAliases.externalOrderId, ids),
+							),
+						),
+				])
+			: [[], []];
+		const rows = [...direct, ...aliases];
 		return Response.json(
 			orderLookupResponseSchema.parse({
 				orders: rows.map((row) => ({
 					externalOrderId: row.externalOrderId,
 					orderId: row.id,
-					hasInvoice: withInvoice.has(row.id),
+					hasInvoice: row.proof > 0,
 					dashboardUrl: dashboardOrderUrl(row.id),
 				})),
 			}),

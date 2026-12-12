@@ -8,14 +8,23 @@ import {
 	IconTrash,
 	IconUpload,
 } from "@tabler/icons-react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { formatBytes, formatRelative } from "#/components/app/format";
-import { Button, Panel, Select, Tag } from "#/components/app/primitives";
+import { Button, Input, Panel, Select, Tag } from "#/components/app/primitives";
+import { orderDetailUrl } from "#/features/ingress/enrichment/urls";
+import {
+	existingDocuments,
+	markEvidence,
+} from "#/features/ledger/evidence.functions";
 import { useInvalidateLedger } from "#/features/ledger/hooks";
 import { deleteDocument } from "#/features/ledger/ledger.functions";
 import type { OrderDetail } from "#/features/ledger/ledger.server";
+import {
+	linkDocumentToOrder,
+	unlinkDocumentFromOrder,
+} from "#/features/lifecycle/lifecycle.functions";
 import { cn } from "#/lib/utils";
 import { errorMessage } from "./shared";
 
@@ -54,7 +63,7 @@ async function uploadDocument(file: File, orderId: string, kind: string) {
 		error?: string;
 		duplicate?: boolean;
 	};
-	if (!response.ok)
+	if (!response.ok || !("id" in json))
 		throw new Error(json.error ?? `Upload failed (${response.status})`);
 	return json;
 }
@@ -85,11 +94,17 @@ export function DocumentPreview({ doc }: { doc: DocumentRow }) {
 
 export function DocumentsPanel({
 	orderId,
+	order,
+	unavailable,
+	hasPage,
 	documents,
 	compact,
 	className,
 }: {
 	orderId: string;
+	order: OrderDetail["order"];
+	unavailable: string | null;
+	hasPage: boolean;
 	documents: DocumentRow[];
 	/** Inspector mode: no inline previews, smaller upload controls. */
 	compact?: boolean;
@@ -101,6 +116,42 @@ export function DocumentsPanel({
 	const [previewId, setPreviewId] = useState<string | null>(null);
 	const [dragging, setDragging] = useState(false);
 
+	const [search, setSearch] = useState<string | null>(null);
+	const [reason, setReason] = useState<string | null>(null);
+	const storeUrl =
+		orderDetailUrl(order.source, order.externalOrderId, order) ??
+		order.orderUrl;
+	const existing = useQuery({
+		queryKey: ["evidence", orderId, search],
+		queryFn: () => existingDocuments({ data: { orderId, q: search ?? "" } }),
+		enabled: search !== null,
+	});
+	const edit = useMutation({
+		mutationFn: async (
+			input:
+				| { type: "link" | "unlink"; documentId: string }
+				| { type: "exception"; reason: string | null },
+		) => {
+			if (input.type === "exception")
+				await markEvidence({ data: { orderId, reason: input.reason } });
+			else
+				await (input.type === "link"
+					? linkDocumentToOrder
+					: unlinkDocumentFromOrder)({
+					data: { orderId, documentId: input.documentId },
+				});
+		},
+		onSuccess: () => {
+			setSearch(null);
+			setReason(null);
+			toast.success("Evidence updated");
+		},
+		onError: (e) => toast.error(errorMessage(e)),
+		onSettled: async () => {
+			await invalidate();
+			if (search !== null) await existing.refetch();
+		},
+	});
 	const upload = useMutation({
 		mutationFn: async (files: File[]) => {
 			let duplicates = 0;
@@ -140,7 +191,12 @@ export function DocumentsPanel({
 			title={
 				<span className="flex items-center gap-2">
 					Documents
-					{!hasInvoice && <Tag tone="danger">Missing invoice</Tag>}
+					{!hasInvoice &&
+						(unavailable ? (
+							<Tag tone="warning">Unavailable</Tag>
+						) : (
+							<Tag tone="danger">Proof needed</Tag>
+						))}
 				</span>
 			}
 			className={className}
@@ -182,6 +238,112 @@ export function DocumentsPanel({
 				</div>
 			}
 		>
+			<div className="space-y-1 border-b px-3 py-2 text-xs">
+				<div className="flex flex-wrap items-center gap-2">
+					{hasPage && <Tag tone="neutral">Store page</Tag>}
+					{storeUrl && /^https:\/\//.test(storeUrl) && (
+						<a
+							href={storeUrl}
+							target="_blank"
+							rel="noreferrer"
+							className="underline"
+						>
+							Open store order
+						</a>
+					)}
+					<Button
+						size="xs"
+						onClick={() => setSearch(search === null ? "" : null)}
+					>
+						{search === null ? "Attach existing" : "Close files"}
+					</Button>
+					{!hasInvoice && !unavailable && (
+						<Button
+							size="xs"
+							onClick={() => setReason(reason === null ? "" : null)}
+						>
+							Mark unavailable
+						</Button>
+					)}
+					{unavailable && (
+						<Button
+							size="xs"
+							disabled={edit.isPending}
+							onClick={() => edit.mutate({ type: "exception", reason: null })}
+						>
+							Remove exception
+						</Button>
+					)}
+				</div>
+				{unavailable && (
+					<p className="text-muted-foreground">
+						Owner exception · {unavailable}
+					</p>
+				)}
+				{!hasInvoice && !unavailable && storeUrl && (
+					<p className="text-muted-foreground">
+						On the store page, choose Save invoices in the extension. A page or
+						screenshot alone does not verify a receipt.
+					</p>
+				)}
+				{reason !== null && (
+					<div className="flex gap-2">
+						<Input
+							aria-label="Reason unavailable"
+							maxLength={500}
+							value={reason}
+							onChange={(e) => setReason(e.target.value)}
+							placeholder="Reason unavailable"
+						/>
+						<Button
+							size="xs"
+							disabled={edit.isPending || !reason.trim()}
+							onClick={() => edit.mutate({ type: "exception", reason })}
+						>
+							Save exception
+						</Button>
+					</div>
+				)}
+				{search !== null && (
+					<div className="space-y-1">
+						<Input
+							aria-label="Search stored files"
+							maxLength={200}
+							value={search}
+							onChange={(e) => setSearch(e.target.value)}
+							placeholder="Search by filename"
+						/>
+						{existing.isError && <p>{errorMessage(existing.error)}</p>}
+						<div className="max-h-48 overflow-y-auto">
+							{existing.data?.map((file) => (
+								<div key={file.id} className="flex items-center gap-1 py-1">
+									<span>{file.kind}</span>
+									<a
+										href={documentUrl(file.id)}
+										className="min-w-0 flex-1 truncate underline"
+										target="_blank"
+										rel="noreferrer"
+									>
+										{file.fileName}
+									</a>
+									<Button
+										size="xs"
+										disabled={edit.isPending}
+										onClick={() =>
+											edit.mutate({ type: "link", documentId: file.id })
+										}
+									>
+										Attach
+									</Button>
+								</div>
+							))}
+							{existing.data?.length === 0 && "No matching files"}
+							{existing.data?.length === 50 &&
+								"Newest 50 matches. Refine the filename to narrow results."}
+						</div>
+					</div>
+				)}
+			</div>
 			{/* biome-ignore lint/a11y/noStaticElementInteractions: drop zone supplements the Upload button */}
 			<div
 				onDragOver={(event) => {
@@ -264,12 +426,26 @@ export function DocumentsPanel({
 											<IconDownload className="size-3.5" />
 										</a>
 										<Button
+											size="xs"
+											disabled={edit.isPending}
+											onClick={() =>
+												edit.mutate({ type: "unlink", documentId: doc.id })
+											}
+											title="Remove only this order link and keep the stored file"
+										>
+											Unlink
+										</Button>
+										<Button
 											variant="ghost"
 											size="xs"
 											aria-label={`Delete ${doc.fileName}`}
 											disabled={remove.isPending}
 											onClick={() => {
-												if (window.confirm(`Delete ${doc.fileName}?`))
+												if (
+													window.confirm(
+														`Permanently delete the stored file and its only order link? ${doc.fileName}?`,
+													)
+												)
 													remove.mutate(doc.id);
 											}}
 										>

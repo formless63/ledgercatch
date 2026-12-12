@@ -14,14 +14,12 @@ import {
 	isNull,
 	lte,
 	notExists,
-	or,
 	type SQL,
 	sql,
 } from "drizzle-orm";
 import type { z } from "zod";
 import { db } from "#/db";
 import { claimableAllocationsForOwner } from "#/features/lifecycle/refunds.server";
-import { documentLinks } from "#/features/lifecycle/schema";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
 import {
 	appendAuditEvent,
@@ -30,9 +28,18 @@ import {
 } from "#/integrations/audit-log/audit.server";
 import { auditEvents } from "#/integrations/audit-log/schema";
 import { auth } from "#/lib/auth";
-import { getApplicationStorage } from "#/lib/storage.server";
 import { exactMinor } from "./amount";
+import {
+	evidenceCountForOrder,
+	linkedDocumentForOrder,
+} from "./attachment-scope";
 import { requeueCapture } from "./captures.server";
+import {
+	deleteEvidenceForOwner,
+	linkInTransaction,
+	unlinkForOwner,
+} from "./evidence.server";
+import { evidenceExceptions } from "./evidence-schema";
 import { orderIdentityForOwner } from "./identity.server";
 import type {
 	bulkOrderUpdateInput,
@@ -342,10 +349,7 @@ export async function listOrdersForOwner(
 			firstItemImage: sql<
 				string | null
 			>`(select i.image_url from ${orderItems} i where i.order_id = "orders"."id" and i.image_url is not null order by i.position limit 1)`,
-			documentCount:
-				sql<number>`(select count(*) from ${documents} d where (d.order_id = "orders"."id" or exists (select 1 from document_links l where l.document_id = d.id and l.order_id = "orders"."id")) and d.kind in ('invoice','receipt'))`.mapWith(
-					Number,
-				),
+			documentCount: evidenceCountForOrder(user.id),
 			total: sql<number>`count(*) over()`.mapWith(Number),
 		})
 		.from(orders)
@@ -410,6 +414,7 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 		captureRows,
 		history,
 		exportRows,
+		[exception],
 	] = await Promise.all([
 		db
 			.select()
@@ -430,18 +435,7 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 				createdAt: documents.createdAt,
 			})
 			.from(documents)
-			.where(
-				or(
-					eq(documents.orderId, orderId),
-					inArray(
-						documents.id,
-						db
-							.select({ id: documentLinks.documentId })
-							.from(documentLinks)
-							.where(eq(documentLinks.orderId, orderId)),
-					),
-				),
-			)
+			.where(linkedDocumentForOrder(ownerId, orderId))
 			.orderBy(desc(documents.createdAt)),
 		db
 			.select({
@@ -489,6 +483,15 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 			.from(exports)
 			.innerJoin(connections, eq(connections.id, exports.connectionId))
 			.where(eq(exports.orderId, orderId)),
+		db
+			.select({ reason: evidenceExceptions.reason })
+			.from(evidenceExceptions)
+			.where(
+				and(
+					eq(evidenceExceptions.ownerId, ownerId),
+					eq(evidenceExceptions.orderId, orderId),
+				),
+			),
 	]);
 	return {
 		order: {
@@ -508,6 +511,7 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 			...a,
 			updatedAt: a.updatedAt.toISOString(),
 		})),
+		unavailable: exception?.reason ?? null,
 		documents: documentRows.map((d) => ({
 			...d,
 			createdAt: d.createdAt.toISOString(),
@@ -819,10 +823,7 @@ export async function getReimbursementsForOwner(ownerId: string) {
 			orderDate: orders.orderDate,
 			payingEntityId: paymentMethods.payingEntityId,
 			paymentLabel: paymentMethods.label,
-			documentCount:
-				sql<number>`(select count(*) from ${documents} d where (d.order_id = "orders"."id" or exists (select 1 from document_links l where l.document_id = d.id and l.order_id = "orders"."id")) and d.kind in ('invoice','receipt'))`.mapWith(
-					Number,
-				),
+			documentCount: evidenceCountForOrder(user.id),
 		})
 		.from(allocations)
 		.innerJoin(orders, eq(orders.id, allocations.orderId))
@@ -1608,29 +1609,8 @@ export async function deleteDocumentForOwner(
 	ownerId: string,
 	documentId: string,
 ) {
-	const user = { id: ownerId };
-	const doc = await findOwnedDocument(user.id, documentId);
-	if (!doc) throw new Error("NOT_FOUND");
-	await db.transaction(async (tx) => {
-		await tx.delete(documents).where(eq(documents.id, doc.id));
-		if (doc.orderId)
-			await audit(
-				tx,
-				{ type: "user", id: user.id },
-				"order.document_removed",
-				doc.orderId,
-				{
-					fileName: doc.fileName,
-				},
-			);
-	});
-	// The sha256 dedupe means one row per object: remove the bytes too.
-	await getApplicationStorage()
-		.deleteObject(doc.storageKey)
-		.catch(() => {});
-	return { ok: true };
+	return deleteEvidenceForOwner(ownerId, documentId);
 }
-
 export async function attachDocumentToOrder(
 	documentId: string,
 	orderId: string | null,
@@ -1647,10 +1627,13 @@ export async function attachDocumentToOrderForOwner(
 	documentId: string,
 	orderId: string | null,
 ) {
-	const user = { id: ownerId };
-	const doc = await findOwnedDocument(user.id, documentId);
+	if (orderId)
+		return db.transaction((tx) =>
+			linkInTransaction(tx, ownerId, documentId, orderId),
+		);
+	const doc = await findOwnedDocument(ownerId, documentId);
 	if (!doc) throw new Error("NOT_FOUND");
-	if (orderId) await ownedOrder(user.id, orderId);
-	await db.update(documents).set({ orderId }).where(eq(documents.id, doc.id));
-	return { ok: true };
+	return doc.orderId
+		? unlinkForOwner(ownerId, documentId, doc.orderId)
+		: { ok: true };
 }

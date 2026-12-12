@@ -8,6 +8,13 @@ import type {
 	DocumentUploadMeta,
 	StoreId,
 } from "#/shared/capture";
+import {
+	cleanupForOwner,
+	linkInTransaction,
+	ownOrder,
+} from "./evidence.server";
+import { evidenceCleanup, pendingDocumentLinks } from "./evidence-schema";
+import { orderIdentityForOwner } from "./identity.server";
 import { afterDocument } from "./outbound.server";
 import { documents, orders } from "./schema";
 import { queueUnresolvedMouserInvoiceForOwner } from "./unresolved-documents.server";
@@ -67,29 +74,32 @@ export async function storeDocument(input: {
 			and(eq(documents.ownerId, input.ownerId), eq(documents.sha256, sha256)),
 		)
 		.limit(1);
-	if (existing[0])
-		return {
-			id: existing[0].id,
-			duplicate: true,
-			orderId: existing[0].orderId,
-		};
-
-	let orderId = input.orderId ?? null;
-	if (!orderId && input.source && input.externalOrderId) {
-		const match = await db
-			.select({ id: orders.id })
-			.from(orders)
-			.where(
-				and(
-					eq(orders.ownerId, input.ownerId),
-					eq(orders.source, input.source),
-					eq(orders.externalOrderId, input.externalOrderId),
-				),
-			)
-			.limit(1);
-		orderId = match[0]?.id ?? null;
+	const { ownerId, source, externalOrderId } = input;
+	const orderId = input.orderId ?? null;
+	if (orderId) await db.transaction((tx) => ownOrder(tx, ownerId, orderId));
+	async function finish(id: string, duplicate: boolean) {
+		if (orderId) {
+			await db.transaction((tx) => linkInTransaction(tx, ownerId, id, orderId));
+			return { id, duplicate, orderId };
+		}
+		if (source && externalOrderId) {
+			// Record the unresolved relationship first, then recheck to cover concurrent parsing.
+			await db
+				.insert(pendingDocumentLinks)
+				.values({ ownerId, documentId: id, source, externalOrderId })
+				.onConflictDoNothing();
+			const [order] = await db
+				.select({ id: orders.id })
+				.from(orders)
+				.where(orderIdentityForOwner(ownerId, source, externalOrderId))
+				.limit(1);
+			if (order)
+				await linkPendingDocuments(ownerId, source, externalOrderId, order.id);
+			return { id, duplicate, orderId: order?.id ?? null };
+		}
+		return { id, duplicate, orderId: null };
 	}
-
+	if (existing[0]) return finish(existing[0].id, true);
 	const storage = getApplicationStorage();
 	const storageKey = storage.createKey(`documents/${input.ownerId}`);
 	const contentType = normalizeContentType(input.contentType);
@@ -117,6 +127,8 @@ export async function storeDocument(input: {
 		.onConflictDoNothing()
 		.returning({ id: documents.id });
 	if (!row) {
+		await db.insert(evidenceCleanup).values({ ownerId, storageKey });
+		await cleanupForOwner(ownerId);
 		const again = await db
 			.select({ id: documents.id, orderId: documents.orderId })
 			.from(documents)
@@ -125,10 +137,11 @@ export async function storeDocument(input: {
 			)
 			.limit(1);
 		if (!again[0]) throw new Error("Document insert failed");
-		return { id: again[0].id, duplicate: true, orderId: again[0].orderId };
+		return finish(again[0].id, true);
 	}
+	const result = await finish(row.id, false);
 	void afterDocument(input.ownerId, row.id);
-	return { id: row.id, duplicate: false, orderId };
+	return result;
 }
 
 export async function storeUploadedDocument(
@@ -193,17 +206,32 @@ export async function linkPendingDocuments(
 	externalOrderId: string,
 	orderId: string,
 ) {
-	await db
-		.update(documents)
-		.set({ orderId })
-		.where(
-			and(
-				eq(documents.ownerId, ownerId),
-				eq(documents.source, source),
-				eq(documents.externalOrderId, externalOrderId),
-				isNull(documents.orderId),
-			),
+	await db.transaction(async (tx) => {
+		const pending = and(
+			eq(pendingDocumentLinks.ownerId, ownerId),
+			eq(pendingDocumentLinks.source, source),
+			eq(pendingDocumentLinks.externalOrderId, externalOrderId),
 		);
+		const waiting = await tx
+			.delete(pendingDocumentLinks)
+			.where(pending)
+			.returning({ id: pendingDocumentLinks.documentId });
+		const legacy = await tx
+			.select({ id: documents.id })
+			.from(documents)
+			.where(
+				and(
+					eq(documents.ownerId, ownerId),
+					eq(documents.source, source),
+					eq(documents.externalOrderId, externalOrderId),
+					isNull(documents.orderId),
+				),
+			);
+		for (const id of [
+			...new Set([...waiting, ...legacy].map((row) => row.id)),
+		].sort())
+			await linkInTransaction(tx, ownerId, id, orderId);
+	});
 }
 
 export async function readDocumentBytes(

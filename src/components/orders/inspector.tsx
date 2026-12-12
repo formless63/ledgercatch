@@ -270,6 +270,12 @@ export function OrderInspector({
 
 			<DuplicateHint orderId={orderId} />
 			<DocumentsPanel
+				key={order.id}
+				order={order}
+				unavailable={detail.data.unavailable}
+				hasPage={detail.data.captures.some(
+					(c) => c.kind === "html_snapshot" || c.kind === "page_text",
+				)}
 				orderId={order.id}
 				documents={detail.data.documents}
 				compact

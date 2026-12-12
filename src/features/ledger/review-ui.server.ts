@@ -18,6 +18,10 @@ import type { z } from "zod";
 import { db } from "#/db";
 import { loadCaptureBody } from "#/features/ops/compaction.server";
 import { netAllocationsForOrders } from "../lifecycle/refunds.server";
+import {
+	eligibleDocumentForOrder,
+	missingEvidenceForOrder,
+} from "./attachment-scope";
 import { requeueCapture } from "./captures.server";
 import type { insightsInput } from "./inputs";
 import { requireUser } from "./ledger.server";
@@ -48,7 +52,7 @@ export async function getClaimStatsForOwner(ownerId: string) {
 			claimId: allocations.claimId,
 			lines: count(),
 			missingInvoices:
-				sql<number>`count(*) filter (where not exists (select 1 from ${documents} d where (d.order_id = "orders"."id" or exists (select 1 from document_links l where l.document_id = d.id and l.order_id = "orders"."id")) and d.kind in ('invoice','receipt')))`.mapWith(
+				sql<number>`count(*) filter (where ${missingEvidenceForOrder(ownerId)})`.mapWith(
 					Number,
 				),
 		})
@@ -164,17 +168,14 @@ export async function getClaimReportForOwner(ownerId: string, claimId: string) {
 				db
 					.select({
 						id: documents.id,
-						orderId: documents.orderId,
+						orderId: orders.id,
 						kind: documents.kind,
 						fileName: documents.fileName,
 					})
-					.from(documents)
+					.from(orders)
+					.innerJoin(documents, eligibleDocumentForOrder(ownerId, orders.id))
 					.where(
-						and(
-							eq(documents.ownerId, user.id),
-							inArray(documents.orderId, orderIds),
-							inArray(documents.kind, ["invoice", "receipt"]),
-						),
+						and(eq(orders.ownerId, ownerId), inArray(orders.id, orderIds)),
 					),
 			])
 		: [[], []];
