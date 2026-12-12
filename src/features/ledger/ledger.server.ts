@@ -358,7 +358,7 @@ export async function listOrdersForOwner(
 		})
 		.from(orders)
 		.where(and(...where))
-		.orderBy(...orderBy)
+		.orderBy(...orderBy, orders.id)
 		.limit(input.limit)
 		.offset(input.offset);
 
@@ -880,15 +880,19 @@ export async function getReimbursementsForOwner(ownerId: string) {
 				sql<number>`coalesce(${claimLines.amountMinor},${allocations.amountMinor})`.mapWith(
 					Number,
 				),
-			currency: allocations.currency,
+			currency: sql<string>`coalesce(${claimLines.currency}, ${allocations.currency})`,
 			reimbursementStatus: allocations.reimbursementStatus,
 			claimId: allocations.claimId,
 			externalOrderId: orders.externalOrderId,
 			merchantName: orders.merchantName,
 			source: orders.source,
 			orderDate: orders.orderDate,
-			payingEntityId: paymentMethods.payingEntityId,
-			paymentLabel: paymentMethods.label,
+			payingEntityId: sql<
+				string | null
+			>`coalesce(${claimLines.payerEntityId}, ${paymentMethods.payingEntityId})`,
+			paymentLabel: sql<
+				string | null
+			>`case when ${claimLines.claimId} is not null then ${claimLines.paymentLabel} else ${paymentMethods.label} end`,
 			documentCount: evidenceCountForOrder(user.id),
 		})
 		.from(allocations)

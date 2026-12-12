@@ -2,14 +2,10 @@
  * Insights and reimbursement summaries in one reporting currency. Each
  * amount is converted at the ECB reference rate of its order date.
  */
-import { and, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db } from "#/db";
-import {
-	allocations,
-	categories,
-	orders,
-	paymentMethods,
-} from "#/features/ledger/schema";
+
+import { distribute } from "../ledger/allocation";
+import { readReportForOwner } from "../ledger/close.server";
+import { getReimbursementsForOwner } from "../ledger/ledger.server";
 import { convertMinorWithRate, type RateTable } from "./fx";
 import { ensureFxRates, loadRateTable } from "./fx.server";
 import { getReportingCurrency } from "./settings.server";
@@ -31,7 +27,7 @@ function converter(table: RateTable, target: string, fallbackDate: string) {
 		currency: string | null,
 		date: string | null,
 	): number | null => {
-		const from = (currency ?? "USD").toUpperCase();
+		const from = (currency ?? "XXX").toUpperCase();
 		if (from === target) return amountMinor;
 		const rate = table.rate(from, target, date ?? fallbackDate);
 		if (!rate) {
@@ -60,7 +56,7 @@ async function prepareTable(
 	target: string,
 ) {
 	const set = new Set(
-		currencies.map((c) => (c ?? "USD").toUpperCase()).concat(target),
+		currencies.map((c) => (c ?? "XXX").toUpperCase()).concat(target),
 	);
 	if (set.size > 1) {
 		try {
@@ -93,47 +89,17 @@ export async function getInsightsConvertedForOwner(
 	const currency = (
 		input.currency ?? (await getReportingCurrency(ownerId, input.entityId))
 	).toUpperCase();
-	const orderWhere = [
-		eq(orders.ownerId, ownerId),
-		gte(orders.orderDate, from),
-		lte(orders.orderDate, to),
-		sql`${orders.reviewState} <> 'ignored'`,
-		sql`${orders.status} <> 'cancelled'`,
-	];
-	const [allocationRows, orderRows] = await Promise.all([
-		db
-			.select({
-				orderId: orders.id,
-				orderDate: orders.orderDate,
-				entityId: allocations.entityId,
-				categoryId: allocations.categoryId,
-				categoryName: categories.name,
-				amountMinor: allocations.amountMinor,
-				currency: allocations.currency,
-				reimbursable: allocations.reimbursable,
-				status: allocations.reimbursementStatus,
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.leftJoin(categories, eq(categories.id, allocations.categoryId))
-			.where(
-				and(
-					...orderWhere,
-					...(input.entityId ? [eq(allocations.entityId, input.entityId)] : []),
-				),
-			),
-		db
-			.select({
-				orderDate: orders.orderDate,
-				source: orders.source,
-				currency: orders.currency,
-				totalMinor: orders.totalMinor,
-				taxMinor: orders.taxMinor,
-				entityId: orders.entityId,
-			})
-			.from(orders)
-			.where(and(...orderWhere)),
-	]);
+	const { cohort, rows } = await readReportForOwner(ownerId, {
+		from,
+		to,
+		entityId: input.entityId,
+	});
+	const allocationRows = cohort
+		.filter((o) => o.included)
+		.flatMap((o) =>
+			o.parts.map((a) => ({ ...a, orderId: o.id, orderDate: o.orderDate })),
+		);
+	const orderRows = rows.filter((r) => r.ordersInScope && !r.exception);
 	const table = await prepareTable(
 		from,
 		to,
@@ -159,16 +125,20 @@ export async function getInsightsConvertedForOwner(
 		const set = entityOrders.get(row.entityId) ?? new Set<string>();
 		set.add(row.orderId);
 		entityOrders.set(row.entityId, set);
-		const categoryKey = row.categoryId ?? "";
-		const category = byCategory.get(categoryKey) ?? {
-			name: row.categoryName,
-			amount: 0,
-		};
-		category.amount += amount;
-		byCategory.set(categoryKey, category);
-		if (row.reimbursable) {
+		const parts = distribute(
+			amount,
+			new Map(row.categories.map((p) => [p.categoryId, p.amountMinor])),
+			null,
+		);
+		for (const part of row.categories) {
+			const key = part.categoryId ?? "";
+			const category = byCategory.get(key) ?? { name: part.name, amount: 0 };
+			category.amount += parts.get(part.categoryId) ?? 0;
+			byCategory.set(key, category);
+		}
+		if (row.claimMinor !== null) {
 			const entry = reimbursement.get(row.status) ?? { amount: 0, count: 0 };
-			entry.amount += amount;
+			entry.amount += convert(row.claimMinor, row.currency, row.orderDate) ?? 0;
 			entry.count += 1;
 			reimbursement.set(row.status, entry);
 		}
@@ -178,12 +148,11 @@ export async function getInsightsConvertedForOwner(
 	let tax = 0;
 	let unassigned = 0;
 	for (const row of orderRows) {
-		if (input.entityId) break;
-		const amount = convert(row.totalMinor ?? 0, row.currency, row.orderDate);
+		const amount = convert(row.gross ?? 0, row.currency, row.orderDate);
 		if (amount == null) continue;
 		total += amount;
-		tax += convert(row.taxMinor ?? 0, row.currency, row.orderDate) ?? 0;
-		if (!row.entityId) unassigned += 1;
+		tax += convert(row.tax ?? 0, row.currency, row.orderDate) ?? 0;
+		if (!row.assigned) unassigned += 1;
 		const entry = bySource.get(row.source) ?? { amount: 0, orders: 0 };
 		entry.amount += amount;
 		entry.orders += 1;
@@ -222,7 +191,8 @@ export async function getInsightsConvertedForOwner(
 		})),
 		totals: {
 			amountMinor: total,
-			taxMinor: tax,
+			taxMinor: input.entityId ? null : tax,
+			unknown: orderRows.filter((r) => r.unknown).length,
 			orders: input.entityId
 				? new Set(allocationRows.map((r) => r.orderId)).size
 				: orderRows.length,
@@ -244,29 +214,12 @@ export async function getReimbursementsConvertedForOwner(
 	const currency = (
 		input.currency ?? (await getReportingCurrency(ownerId))
 	).toUpperCase();
-	const rows = await db
-		.select({
-			orderDate: orders.orderDate,
-			owingEntityId: allocations.entityId,
-			payerEntityId: paymentMethods.payingEntityId,
-			status: allocations.reimbursementStatus,
-			amountMinor: allocations.amountMinor,
-			currency: allocations.currency,
-		})
-		.from(allocations)
-		.innerJoin(orders, eq(orders.id, allocations.orderId))
-		.leftJoin(paymentMethods, eq(paymentMethods.id, orders.paymentMethodId))
-		.where(
-			and(
-				eq(orders.ownerId, ownerId),
-				eq(allocations.reimbursable, true),
-				inArray(allocations.reimbursementStatus, [
-					"pending",
-					"submitted",
-					"rejected",
-				]),
-			),
-		);
+	const rows = (await getReimbursementsForOwner(ownerId)).open.map((r) => ({
+		...r,
+		owingEntityId: r.entityId,
+		payerEntityId: r.payingEntityId,
+		status: r.reimbursementStatus,
+	}));
 	const dates = rows.map((r) => r.orderDate).filter(Boolean) as string[];
 	const today = new Date().toISOString().slice(0, 10);
 	const table = await prepareTable(

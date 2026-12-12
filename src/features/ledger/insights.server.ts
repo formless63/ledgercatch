@@ -1,162 +1,210 @@
-import { and, eq, gte, lte, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { db } from "#/db";
+import { readReportForOwner, weeklyForOwner } from "./close.server";
 import type { insightsInput } from "./inputs";
 import { requireUser } from "./ledger.server";
-import { allocations, categories, documents, orders } from "./schema";
 
-/** Spend analytics over allocations (assigned spend) and orders (all captured). */
-export async function getInsights(input: z.output<typeof insightsInput>) {
-	return getInsightsForOwner((await requireUser()).id, input);
+type Filter = z.output<typeof insightsInput>;
+function group<T>(map: Map<string, T>, keys: unknown[], empty: T) {
+	const key = JSON.stringify(keys);
+	const row = map.get(key) ?? empty;
+	map.set(key, row);
+	return row;
 }
-
-export async function getInsightsForOwner(
-	ownerId: string,
-	input: z.output<typeof insightsInput>,
-) {
-	const user = { id: ownerId };
+function summary(currency: string | null) {
+	return {
+		currency,
+		amountMinor: 0,
+		taxMinor: 0,
+		orders: 0,
+		unassigned: 0,
+		unknown: 0,
+		unknownTax: 0,
+		missingInvoices: 0,
+		allocatedMinor: 0,
+		refundedMinor: 0,
+		netMinor: 0,
+		verifiedMinor: 0,
+		pendingMinor: 0,
+		recordedMinor: 0,
+		confirmedMinor: 0,
+		exportedMinor: 0,
+		unknownExports: 0,
+		unrecorded: 0,
+		business: 0,
+		withEvidence: 0,
+	};
+}
+async function report(ownerId: string, input: Filter) {
 	const to = input.to ?? new Date().toISOString().slice(0, 10);
 	const from =
 		input.from ??
-		new Date(new Date(to).getTime() - 365 * 86_400_000)
+		new Date(new Date(to).getTime() - 365 * 86400000)
 			.toISOString()
 			.slice(0, 10);
-	const orderWhere: SQL[] = [
-		eq(orders.ownerId, user.id),
-		gte(orders.orderDate, from),
-		lte(orders.orderDate, to),
-		sql`${orders.reviewState} <> 'ignored'`,
-		sql`${orders.status} <> 'cancelled'`,
-	];
-	const allocationWhere = [...orderWhere];
-	if (input.entityId)
-		allocationWhere.push(eq(allocations.entityId, input.entityId));
-
-	const month = sql<string>`to_char(${orders.orderDate}::date, 'YYYY-MM')`;
-	const sumAlloc =
-		sql<number>`coalesce(sum(${allocations.amountMinor}), 0)::bigint`.mapWith(
-			Number,
-		);
-
-	const [
-		byMonthEntity,
-		byEntity,
-		bySource,
-		byCategory,
-		reimbursement,
-		totals,
-		missing,
-	] = await Promise.all([
-		db
-			.select({
+	const range = { from, to, entityId: input.entityId };
+	const { cohort, rows } = await readReportForOwner(ownerId, range);
+	const totals = new Map<string, ReturnType<typeof summary>>();
+	const sources = new Map<
+		string,
+		{
+			source: string;
+			currency: string | null;
+			amountMinor: number;
+			orders: number;
+		}
+	>();
+	const entities = new Map<
+		string,
+		{ entityId: string; currency: string; amountMinor: number; orders: number }
+	>();
+	const monthly = new Map<
+		string,
+		{ month: string; entityId: string; currency: string; amountMinor: number }
+	>();
+	const categories = new Map<
+		string,
+		{
+			categoryId: string | null;
+			name: string | null;
+			currency: string;
+			amountMinor: number;
+		}
+	>();
+	const reimbursement = new Map<
+		string,
+		{ status: string; currency: string; amountMinor: number; count: number }
+	>();
+	for (const row of rows) {
+		if (row.exception) continue;
+		const c = row.currency;
+		const t = group(totals, [c], summary(c));
+		t.allocatedMinor += row.allocated;
+		t.refundedMinor += row.refunded;
+		t.netMinor += row.net ?? 0;
+		t.verifiedMinor += row.verified;
+		t.pendingMinor += row.pending;
+		t.recordedMinor += row.recorded;
+		t.confirmedMinor += row.confirmed;
+		t.exportedMinor += row.exported;
+		t.unknownExports += row.unknownExports;
+		if (!row.ordersInScope) continue;
+		t.orders++;
+		t.amountMinor += row.gross ?? 0;
+		t.taxMinor += row.tax ?? 0;
+		if (row.tax === null) t.unknownTax++;
+		if (row.unknown) t.unknown++;
+		if (!row.assigned) t.unassigned++;
+		if (row.missing) t.missingInvoices++;
+		if (row.business) {
+			t.business++;
+			if (row.proof) t.withEvidence++;
+		}
+		if (!input.entityId && !row.payments && (row.gross ?? 0) > 0)
+			t.unrecorded++;
+		const s = group(sources, [c, row.source], {
+			source: row.source,
+			currency: c,
+			amountMinor: 0,
+			orders: 0,
+		});
+		s.amountMinor += row.gross ?? 0;
+		s.orders++;
+	}
+	const missingInvoices = [];
+	for (const o of cohort) {
+		if (!o.included) continue;
+		const month = o.orderDate?.slice(0, 7) ?? "";
+		if (o.missing && o.parts.length) {
+			const { id, orderDate, source, merchantName, externalOrderId } = o;
+			const scoped = input.entityId ? o.parts[0] : null;
+			missingInvoices.push({
+				id,
+				orderDate,
+				source,
+				merchantName,
+				externalOrderId,
+				entityId: scoped?.entityId ?? o.entityId,
+				currency: scoped?.currency ?? o.currency,
+				totalMinor: scoped?.amountMinor ?? o.totalMinor,
+			});
+		}
+		for (const a of o.parts) {
+			const { entityId, currency, amountMinor, status } = a;
+			const t = group(entities, [entityId, currency], {
+				entityId,
+				currency,
+				amountMinor: 0,
+				orders: 0,
+			});
+			t.amountMinor += amountMinor;
+			t.orders++;
+			group(monthly, [month, entityId, currency], {
 				month,
-				entityId: allocations.entityId,
-				currency: allocations.currency,
-				amountMinor: sumAlloc,
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.where(and(...allocationWhere))
-			.groupBy(month, allocations.entityId, allocations.currency)
-			.orderBy(month),
-		db
-			.select({
-				entityId: allocations.entityId,
-				currency: allocations.currency,
-				amountMinor: sumAlloc,
-				orders: sql<number>`count(distinct ${orders.id})`.mapWith(Number),
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.where(and(...allocationWhere))
-			.groupBy(allocations.entityId, allocations.currency),
-		db
-			.select({
-				source: orders.source,
-				currency: orders.currency,
-				amountMinor:
-					sql<number>`coalesce(sum(${orders.totalMinor}), 0)::bigint`.mapWith(
-						Number,
-					),
-				orders: sql<number>`count(*)`.mapWith(Number),
-			})
-			.from(orders)
-			.where(and(...orderWhere))
-			.groupBy(orders.source, orders.currency),
-		db
-			.select({
-				categoryId: allocations.categoryId,
-				name: categories.name,
-				currency: allocations.currency,
-				amountMinor: sumAlloc,
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.leftJoin(categories, eq(categories.id, allocations.categoryId))
-			.where(and(...allocationWhere))
-			.groupBy(allocations.categoryId, categories.name, allocations.currency),
-		db
-			.select({
-				status: allocations.reimbursementStatus,
-				currency: allocations.currency,
-				amountMinor: sumAlloc,
-				count: sql<number>`count(*)`.mapWith(Number),
-			})
-			.from(allocations)
-			.innerJoin(orders, eq(orders.id, allocations.orderId))
-			.where(and(...allocationWhere, eq(allocations.reimbursable, true)))
-			.groupBy(allocations.reimbursementStatus, allocations.currency),
-		db
-			.select({
-				currency: orders.currency,
-				amountMinor:
-					sql<number>`coalesce(sum(${orders.totalMinor}), 0)::bigint`.mapWith(
-						Number,
-					),
-				taxMinor:
-					sql<number>`coalesce(sum(${orders.taxMinor}), 0)::bigint`.mapWith(
-						Number,
-					),
-				orders: sql<number>`count(*)`.mapWith(Number),
-				unassigned:
-					sql<number>`count(*) filter (where ${orders.entityId} is null)`.mapWith(
-						Number,
-					),
-			})
-			.from(orders)
-			.where(and(...orderWhere))
-			.groupBy(orders.currency),
-		db
-			.select({
-				id: orders.id,
-				source: orders.source,
-				externalOrderId: orders.externalOrderId,
-				merchantName: orders.merchantName,
-				orderDate: orders.orderDate,
-				totalMinor: orders.totalMinor,
-				currency: orders.currency,
-				entityId: orders.entityId,
-			})
-			.from(orders)
-			.where(
-				and(
-					...orderWhere,
-					sql`${orders.entityId} is not null`,
-					sql`not exists (select 1 from ${documents} d where (d.order_id = "orders"."id" or exists (select 1 from document_links l where l.document_id = d.id and l.order_id = "orders"."id")) and d.kind in ('invoice','receipt'))`,
-				),
-			)
-			.orderBy(sql`${orders.orderDate} desc`)
-			.limit(50),
-	]);
-
-	return {
+				entityId,
+				currency,
+				amountMinor: 0,
+			}).amountMinor += amountMinor;
+			for (const { categoryId, name, amountMinor } of a.categories)
+				group(categories, [categoryId, currency], {
+					categoryId,
+					name,
+					currency,
+					amountMinor: 0,
+				}).amountMinor += amountMinor;
+			if (a.claimMinor !== null) {
+				const r = group(reimbursement, [status, currency], {
+					status,
+					currency,
+					amountMinor: 0,
+					count: 0,
+				});
+				r.amountMinor += a.claimMinor;
+				r.count++;
+			}
+		}
+	}
+	const data = {
 		range: { from, to },
-		byMonthEntity,
-		byEntity,
-		bySource,
-		byCategory,
-		reimbursement,
-		totals,
-		missingInvoices: missing,
+		scope: input.entityId ? "allocation" : "order",
+		byMonthEntity: [...monthly.values()].sort((a, b) =>
+			a.month.localeCompare(b.month),
+		),
+		byEntity: [...entities.values()],
+		byCategory: [...categories.values()],
+		bySource: [...sources.values()],
+		reimbursement: [...reimbursement.values()],
+		totals: [...totals.values()].map((t) => ({
+			...t,
+			recordedMinor: input.entityId ? null : t.recordedMinor,
+			confirmedMinor: input.entityId ? null : t.confirmedMinor,
+			unrecorded: input.entityId ? null : t.unrecorded,
+			taxMinor: input.entityId ? null : t.taxMinor,
+		})),
+		missingInvoices,
+		changedClaims: new Set(
+			rows.flatMap((r) => r.claims.filter((c) => c.changed).map((c) => c.id)),
+		).size,
+		changedExports: new Set(
+			rows.flatMap((r) => r.postings.filter((c) => c.changed).map((c) => c.id)),
+		).size,
+		exceptions: new Set(rows.filter((r) => r.exception).map((r) => r.id)).size,
 	};
+	return { data, rows };
+}
+
+export async function getInsightsForOwner(ownerId: string, input: Filter) {
+	return (await report(ownerId, input)).data;
+}
+export async function getInsights(input: Filter) {
+	const ownerId = (await requireUser()).id;
+	const { data, rows } = await report(ownerId, input);
+	return { ...data, rows, weekly: await weeklyForOwner(ownerId, data.range) };
+}
+export async function orderFunding(id: string) {
+	const { rows } = await readReportForOwner(
+		(await requireUser()).id,
+		{ from: "", to: "" },
+		id,
+	);
+	return rows;
 }

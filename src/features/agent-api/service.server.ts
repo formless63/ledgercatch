@@ -62,6 +62,7 @@ import {
 	allocations,
 	captures,
 	categories,
+	claimLines,
 	claims,
 	documents,
 	entities,
@@ -425,18 +426,27 @@ export async function listClaims(
 		.select({
 			claim: claims,
 			allocationCount:
-				sql<number>`(select count(*) from ${allocations} a where a.claim_id = "claims"."id")`.mapWith(
+				sql<number>`coalesce(nullif((select count(*) from ${claimLines} l where l.claim_id="claims"."id" and l.owner_id=${ownerId}),0),(select count(*) from ${allocations} a join ${orders} o on o.id=a.order_id where a.claim_id="claims"."id" and o.owner_id=${ownerId}))`.mapWith(
 					Number,
 				),
 			total: sql<number>`count(*) over()`.mapWith(Number),
 		})
 		.from(claims)
 		.where(and(...where))
-		.orderBy(desc(claims.createdAt))
+		.orderBy(desc(claims.createdAt), desc(claims.id))
 		.limit(input.limit)
 		.offset(input.offset);
+	const total =
+		rows[0]?.total ??
+		(
+			await db
+				.select({ value: sql<number>`count(*)`.mapWith(Number) })
+				.from(claims)
+				.where(and(...where))
+		)[0]?.value ??
+		0;
 	return {
-		total: rows[0]?.total ?? 0,
+		total,
 		limit: input.limit,
 		offset: input.offset,
 		claims: rows.map(({ claim, allocationCount }) => ({
