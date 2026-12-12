@@ -228,6 +228,8 @@ export const orders = pgTable(
 		itemsText: text("items_text"),
 		/** Rule that last auto-assigned this order. */
 		ruleId: uuid("rule_id"),
+		/** Explicit owner decisions, including clears, take precedence over rules. */
+		manualFields: text("manual_fields").array().notNull().default(sql`'{}'`),
 		firstSeenAt: ts("first_seen_at").defaultNow().notNull(),
 		lastCapturedAt: ts("last_captured_at").defaultNow().notNull(),
 		filedAt: ts("filed_at"),
@@ -698,4 +700,31 @@ export const ledgerTransitions = pgTable(
 	(t) => [
 		uniqueIndex("ledger_transition_identity").on(t.ownerId, t.type, t.identity),
 	],
+);
+
+/** One atomic review decision. Only classification state is retained here. */
+export type ReviewSnapshot = Pick<
+	typeof orders.$inferSelect,
+	| "entityId"
+	| "categoryId"
+	| "paymentMethodId"
+	| "reviewState"
+	| "tags"
+	| "ruleId"
+	| "reimbursableOverride"
+	| "manualFields"
+> & { filedAt: string | null };
+export const reviewBatches = pgTable(
+	"review_batches",
+	{
+		id: uuid("id").primaryKey().defaultRandom(),
+		ownerId: owner(),
+		mode: text("mode", { enum: ["rules", "manual"] }).notNull(),
+		changes: jsonb("changes")
+			.$type<Array<{ id: string; before: ReviewSnapshot; version: string }>>()
+			.notNull(),
+		createdAt: ts("created_at").defaultNow().notNull(),
+		undoneAt: ts("undone_at"),
+	},
+	(t) => [index("review_batches_owner_idx").on(t.ownerId, t.createdAt)],
 );
