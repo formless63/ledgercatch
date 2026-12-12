@@ -28,8 +28,23 @@ export const listEntityShares = createServerFn({ method: "GET" }).handler(
 	},
 );
 
+const shareTarget = z.object({
+	entityId: uuid,
+	email: z.string().min(3).max(254),
+});
+export const previewEntityShare = createServerFn({ method: "POST" })
+	.validator(shareTarget)
+	.handler(async ({ data }) => {
+		const s = await server();
+		return s.previewShareForOwner((await s.requireSessionUser()).id, data);
+	});
 export const inviteEntityShare = createServerFn({ method: "POST" })
-	.validator(z.object({ entityId: uuid, email: z.string().min(3).max(254) }))
+	.validator(
+		shareTarget.extend({
+			previewHash: z.string().length(64),
+			acknowledged: z.literal(true),
+		}),
+	)
 	.handler(async ({ data }) => {
 		const s = await server();
 		const owner = await s.requireSessionUser();
