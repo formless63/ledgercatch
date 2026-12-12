@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "#/db";
 import { maybeQueueEnrichment } from "#/features/ingress/enrichment/queue.server";
 import { parseCaptureByKind } from "#/features/ingress/kinds.server";
@@ -15,7 +15,6 @@ import {
 	type Tx,
 	upsertParsedOrder,
 } from "./orders.server";
-import { emitCaptureFailed, emitOrderEvent } from "./outbound.server";
 import { resetCaptureSupportForOwner } from "./reparse-support.server";
 import { evaluateRules, type RuleSubject } from "./rules";
 import {
@@ -27,6 +26,7 @@ import {
 	paymentMethods,
 	rules,
 } from "./schema";
+import { recordCaptureFailure, recordOrderCreated } from "./transitions.server";
 
 function payloadOf(capture: typeof captures.$inferSelect): CapturePayload {
 	if (capture.kind === "api_json")
@@ -268,15 +268,24 @@ export async function processCapture(captureId: string) {
 		parsed = await runParser(capture);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		await db
-			.update(captures)
-			.set({
-				status: "failed",
-				error: message.slice(0, 2000),
-				parsedAt: new Date(),
-			})
-			.where(eq(captures.id, captureId));
-		void emitCaptureFailed(captureId);
+		await db.transaction(async (tx) => {
+			const [failed] = await tx
+				.update(captures)
+				.set({
+					status: "failed",
+					error: message.slice(0, 2000),
+					parsedAt: new Date(),
+				})
+				.where(
+					and(
+						eq(captures.ownerId, capture.ownerId),
+						eq(captures.id, captureId),
+						sql`${captures.status} <> 'ignored'`,
+					),
+				)
+				.returning();
+			if (failed) await recordCaptureFailure(tx, failed);
+		});
 		return { failed: message };
 	}
 
@@ -286,7 +295,7 @@ export async function processCapture(captureId: string) {
 			// Errors/unsupported formats cannot disprove an older parse.
 			if (result.outcome === "no_orders")
 				await resetCaptureSupportForOwner(tx, capture.ownerId, captureId);
-			await tx
+			const [outcome] = await tx
 				.update(captures)
 				.set({
 					// Human-supplied material (manual page captures, uploaded/Paperless
@@ -302,9 +311,17 @@ export async function processCapture(captureId: string) {
 					ordersFound: 0,
 					parsedAt: new Date(),
 				})
-				.where(eq(captures.id, captureId));
+				.where(
+					and(
+						eq(captures.ownerId, capture.ownerId),
+						eq(captures.id, captureId),
+						sql`${captures.status} <> 'ignored'`,
+					),
+				)
+				.returning();
+			if (outcome) await recordCaptureFailure(tx, outcome);
 		});
-		void emitCaptureFailed(captureId);
+
 		publishLedgerEvent(capture.ownerId, { type: "capture", captureId });
 		return { outcome: result.outcome };
 	}
@@ -368,6 +385,8 @@ export async function processCapture(captureId: string) {
 					await applyRulesToNewOrder(tx, capture.ownerId, outcome.orderId);
 			}
 			await recomputeAllocations(tx, outcome.orderId);
+			if (outcome.created)
+				await recordOrderCreated(tx, capture.ownerId, outcome.orderId);
 			await maybeQueueEnrichment(tx, {
 				ownerId: capture.ownerId,
 				orderId: outcome.orderId,
@@ -398,9 +417,6 @@ export async function processCapture(captureId: string) {
 			order.orderId,
 		);
 
-	for (const order of touched)
-		if (order.created)
-			void emitOrderEvent(capture.ownerId, order.orderId, "order.created");
 	publishLedgerEvent(capture.ownerId, {
 		type: "orders",
 		orderIds: touched.map((order) => order.orderId),

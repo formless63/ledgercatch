@@ -1,0 +1,9 @@
+# Reviewing accounting deliveries
+
+Review the destination, net amounts by category and file list before queueing expenses. A split purchase can include a complete invoice or receipt showing another entity’s items. Only send these files to authorized recipients. A mixed receipt requires the interactive preview. Automated Paperless push sends complete files, so verify that recipient before enabling it.
+
+The queue freezes each accepted request under a unique reference. An allocation with several categories creates a separate posting per positive category, using its mapping and a numbered reference. Item refunds reduce their own category first. The order view preserves the gross and net amounts, file names, references and confirmed remote IDs. A retry reuses the original request and skips completed categories.
+
+A stale entry needs review. If the source changes or the provider cannot confirm a matching amount, currency and mapping, check the destination by reference. Check each category and attachment, including any entry marked unconfirmed. A worker interruption can leave a remote entry without local confirmation. Reverse any existing posting in the destination before confirming reversal in the order view. Confirm only if no posting remains. This records the review and permits a fresh request. It does not edit the provider. Keep a connection with history disabled instead of deleting it. A legacy export whose allocation still exists can recover its order and entity. Historical amounts and lost links cannot be inferred.
+
+The capture and expense workers queue subscribed deliveries transactionally. Native delivery retries preserve the event ID and serialized body. Receivers must deduplicate by ID. The scheduler reconciles pending captures and queued or sending exports with no active work. It marks interrupted work for review without resending it. The oldest pending capture alert uses the capture failure notification preference.

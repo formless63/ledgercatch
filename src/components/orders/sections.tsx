@@ -33,6 +33,7 @@ import {
 	useInvalidateLedger,
 } from "#/features/ledger/hooks";
 import {
+	confirmExportReversed,
 	explainRules,
 	listConnections,
 	listRules,
@@ -455,6 +456,7 @@ export function ShipmentsList({ detail }: { detail: OrderDetail }) {
 const EXPORT_TONES: Record<string, Tone> = {
 	queued: "primary",
 	sending: "primary",
+	stale: "warning",
 	sent: "success",
 	failed: "danger",
 	skipped: "neutral",
@@ -468,7 +470,17 @@ export function ExportsSection({ detail }: { detail: OrderDetail }) {
 		queryFn: () => listConnections(),
 	});
 	const { order, allocations, exports } = detail;
-	if (allocations.length === 0)
+	const invalidate = useInvalidateLedger();
+	const review = useMutation({
+		mutationFn: (row: (typeof exports)[number]) =>
+			confirmExportReversed({ data: { id: row.id, attemptId: row.attemptId } }),
+		onSuccess: () => {
+			void invalidate();
+			toast.success("External correction recorded");
+		},
+		onError: (error) => toast.error(error.message),
+	});
+	if (allocations.length === 0 && !exports.length)
 		return (
 			<p className="text-xs text-muted-foreground">
 				Nothing to export until the order is allocated to an entity.
@@ -493,7 +505,81 @@ export function ExportsSection({ detail }: { detail: OrderDetail }) {
 					Connections
 				</Link>
 			</div>
+			{exports.flatMap((row) =>
+				row.requests.map((request) => (
+					<details
+						className="rounded border border-border p-2 text-xs"
+						key={request.reference}
+					>
+						<summary className="cursor-pointer">
+							{request.destination} ·{" "}
+							<Money minor={request.amountMinor} currency={request.currency} />{" "}
+							net · {request.reference}
+						</summary>
+						<p>
+							Gross{" "}
+							<Money minor={request.grossMinor} currency={request.currency} />
+						</p>
+						{request.categories.map((part) => (
+							<div key={part.categoryId ?? "none"}>
+								{part.name ?? "Uncategorized"} ·{" "}
+								<Money minor={part.amountMinor} currency={request.currency} /> ·{" "}
+								{part.remoteId ?? "Unconfirmed"}
+							</div>
+						))}
+						{request.files.length > 0 && (
+							<p>Files requested · {request.files.join(", ")}</p>
+						)}
+					</details>
+				)),
+			)}
 			<ul className="flex flex-col gap-2">
+				{exports
+					.filter(
+						(row) =>
+							!row.allocationId ||
+							["failed", "skipped", "stale"].includes(row.status),
+					)
+					.map((row) => (
+						<li
+							key={row.id}
+							className="rounded border border-border p-2 text-xs"
+						>
+							<div>
+								{row.connectionName} · {row.status} ·{" "}
+								{row.amountMinor !== null && row.currency ? (
+									<Money minor={row.amountMinor} currency={row.currency} />
+								) : (
+									"Original amount unknown"
+								)}{" "}
+								{row.remoteId ?? ""}
+							</div>
+							{!row.allocationId && (
+								<p>
+									Allocation removed. Check the original entry in the
+									destination.
+								</p>
+							)}
+							<p>{row.error}</p>
+							{!row.reviewedAt &&
+								["failed", "skipped", "stale"].includes(row.status) && (
+									<Button
+										size="xs"
+										disabled={review.isPending}
+										onClick={() => {
+											if (
+												window.confirm(
+													"Confirm the destination has no remaining posting for this request. Reverse any posted amounts and check all category entries first. This records your review and allows a new export.",
+												)
+											)
+												review.mutate(row);
+										}}
+									>
+										Confirm reversal or no posting
+									</Button>
+								)}
+						</li>
+					))}
 				{allocations.map((allocation) => {
 					const entity = entityById.get(allocation.entityId);
 					const rows = exports.filter((e) => e.allocationId === allocation.id);
@@ -549,14 +635,12 @@ export function ExportsSection({ detail }: { detail: OrderDetail }) {
 											{formatRelative(row.sentAt)}
 										</span>
 									)}
-									{(row.status === "skipped" ||
-										row.status === "sent" ||
-										row.status === "failed") && (
+									{(row.status === "skipped" || row.status === "failed") && (
 										<Button
 											size="xs"
 											variant="ghost"
 											className="ml-auto"
-											title="Push again, bypassing duplicate checks"
+											title="Check the original request before retrying"
 											disabled={exportOrders.isPending}
 											onClick={() =>
 												exportOrders.mutate({
@@ -567,7 +651,7 @@ export function ExportsSection({ detail }: { detail: OrderDetail }) {
 											}
 										>
 											<IconRefresh />
-											Force re-push
+											Review and retry
 										</Button>
 									)}
 									{row.error && (

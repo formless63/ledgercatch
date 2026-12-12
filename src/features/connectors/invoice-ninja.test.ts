@@ -131,12 +131,23 @@ describe("invoice ninja", () => {
 		expect(new Uint8Array(await file.arrayBuffer())).toEqual(pdf);
 	});
 
-	it("returns duplicate when our reference is already present", async () => {
+	it("requires matching amounts and currency for an exact duplicate", async () => {
 		const { fetch, calls } = route({
+			"GET /api/v1/statics": () => json(statics),
 			"GET /api/v1/expenses": () =>
 				json({
 					data: [
-						{ id: "OLD", number: "0007", public_notes: "x · [OT-1a2b3c4d]" },
+						{
+							id: "OLD",
+							amount: "42.5000",
+							currency_id: "3",
+							category_id: "cat-hash",
+							payment_type_id: "5",
+							transaction_reference: payload().orderRef,
+							date: payload().date,
+							number: "0007",
+							public_notes: "x · [OT-1a2b3c4d]",
+						},
 					],
 				}),
 		});
@@ -149,7 +160,12 @@ describe("invoice ninja", () => {
 			exact: true,
 			remoteId: "OLD",
 		});
-		expect(calls).toHaveLength(1);
+		const changed = await invoiceNinjaProvider.pushExpense(
+			{ config, secret, fetch },
+			payload({ amount: "30.00" }),
+		);
+		expect(changed).toMatchObject({ status: "duplicate", exact: false });
+		expect(calls.every((c) => c.method === "GET")).toBe(true);
 	});
 
 	it("reuses existing vendor and reports upload failure as a warning", async () => {

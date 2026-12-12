@@ -385,7 +385,7 @@ export const paperlessSource: SourceModule = {
 			key: "pushInvoices",
 			label: "Push invoices to Paperless",
 			type: "checkbox",
-			help: "Allow sending invoices captured by this app to Paperless.",
+			help: "Automatically sends full receipts and invoices, including items belonging to other entities. Enable only for an authorized recipient.",
 		},
 		{
 			key: "pushTag",
