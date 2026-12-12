@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("./outbound.server", () => ({
@@ -17,7 +17,7 @@ describe.skipIf(!enabled)(
 		const { auditEvents } = await import("#/integrations/audit-log/schema");
 		const auditModule = await import("#/integrations/audit-log/audit.server");
 		const { setClaimStatusForOwner } = await import("./ledger.server");
-		const { emitClaimPaid } = await import("./outbound.server");
+		const { ledgerTransitions } = await import("./schema");
 		const ownerId = `claim-audit-${crypto.randomUUID()}`;
 		const otherId = `claim-other-${crypto.randomUUID()}`;
 		let payerId: string;
@@ -211,7 +211,7 @@ describe.skipIf(!enabled)(
 						throw new Error("Injected audit failure");
 					return original(tx, event);
 				});
-			vi.mocked(emitClaimPaid).mockClear();
+
 			try {
 				await expect(
 					setClaimStatusForOwner(ownerId, { id: row.claim.id, status: "paid" }),
@@ -237,7 +237,17 @@ describe.skipIf(!enabled)(
 				.from(auditEvents)
 				.where(eq(auditEvents.subjectId, row.claim.id));
 			expect(events).toEqual([]);
-			expect(emitClaimPaid).not.toHaveBeenCalled();
+			expect(
+				await db
+					.select()
+					.from(ledgerTransitions)
+					.where(
+						and(
+							eq(ledgerTransitions.ownerId, ownerId),
+							like(ledgerTransitions.identity, `${row.claim.id}:%`),
+						),
+					),
+			).toEqual([]);
 		});
 	},
 );

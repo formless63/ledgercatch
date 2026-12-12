@@ -28,6 +28,7 @@ import type {
 } from "#/features/ledger/inputs";
 import {
 	bulkUpdateOrders,
+	previewExports,
 	queueExports,
 	updateOrder,
 	updateOrderItem,
@@ -208,17 +209,23 @@ export function useOrderActions() {
 
 	const exportOrders = useMutation({
 		mutationKey: MUTATION_KEY,
-		mutationFn: (input: {
+		mutationFn: async (input: {
 			orderIds?: string[];
 			allocationIds?: string[];
 			connectionId?: string;
 			force?: boolean;
-		}) => queueExports({ data: input }),
+		}) => {
+			const preview = await previewExports({ data: input });
+			if (!preview.lines.length) return { queued: 0, skipped: preview.skipped };
+			if (!(await confirmExport(preview))) return null;
+			return queueExports({ data: { ...input, previewHash: preview.hash } });
+		},
 		onSuccess: (result) => {
+			if (!result) return;
 			if (result.queued === 0)
 				toast.warning(
 					result.skipped
-						? `Nothing queued — ${result.skipped} skipped (already sent or no connection for that entity)`
+						? `Nothing queued — ${result.skipped} skipped (already queued, requires correction or no eligible connection)`
 						: "Nothing to export",
 				);
 			else
@@ -547,4 +554,50 @@ export function minorToDecimal(minor: number | null | undefined) {
 	const sign = minor < 0 ? "-" : "";
 	const abs = Math.abs(minor);
 	return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+}
+
+/** A scrollable native modal keeps large selections reviewable without truncation. */
+function confirmExport(preview: Awaited<ReturnType<typeof previewExports>>) {
+	return new Promise<boolean>((resolve) => {
+		const dialog = document.createElement("dialog");
+		dialog.className =
+			"m-auto w-[min(38rem,95vw)] rounded-lg border border-border bg-background p-4 text-foreground shadow-xl backdrop:bg-black/50";
+		dialog.setAttribute("aria-label", "Review accounting export");
+		const heading = document.createElement("h2");
+		heading.className = "text-sm font-semibold";
+		heading.textContent = "Review accounting export";
+		dialog.append(heading);
+		if (preview.mixed) {
+			const warning = document.createElement("p");
+			warning.className = "my-2 rounded border border-amber-500/60 p-2 text-xs";
+			warning.textContent =
+				"Complete receipts include other entities’ items. Each listed destination receives the whole file. Confirm that each recipient is authorized.";
+			dialog.append(warning);
+		}
+		const lines = document.createElement("ol");
+		lines.className =
+			"my-3 max-h-[55vh] divide-y divide-border overflow-y-auto text-xs";
+		for (const text of preview.lines) {
+			const li = document.createElement("li");
+			li.className = "break-words py-2";
+			li.textContent = text;
+			lines.append(li);
+		}
+		const cancel = document.createElement("button");
+		cancel.className = "rounded border px-3 py-1 text-xs";
+		cancel.textContent = "Cancel";
+		cancel.onclick = () => dialog.close("cancel");
+		const submit = document.createElement("button");
+		submit.className =
+			"ml-2 rounded bg-primary px-3 py-1 text-xs text-primary-foreground";
+		submit.textContent = `Queue ${preview.lines.length} exports`;
+		submit.onclick = () => dialog.close("send");
+		dialog.append(lines, cancel, submit);
+		dialog.onclose = () => {
+			resolve(dialog.returnValue === "send");
+			dialog.remove();
+		};
+		document.body.append(dialog);
+		dialog.showModal();
+	});
 }

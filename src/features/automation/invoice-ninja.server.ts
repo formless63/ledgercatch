@@ -28,8 +28,6 @@ import {
 import { claimSettingsInput, clientMappingInput } from "./inputs";
 import { notifyOwner } from "./notify.server";
 import { invoiceNinjaClaimDrafts, invoiceNinjaClaimSettings } from "./schema";
-import { buildClaimPayload } from "./webhook-events";
-import { emitLedgerWebhook } from "./webhooks.server";
 
 const ctxFor = (ownerId: string): TrustedContext => ({
 	actorUserId: ownerId,
@@ -473,11 +471,6 @@ export async function afterClaimsCreated(ownerId: string, claimIds: string[]) {
 			.from(claims)
 			.where(and(eq(claims.id, claimId), eq(claims.ownerId, ownerId)));
 		if (!claim) continue;
-		await emitLedgerWebhook(
-			ownerId,
-			"claim.created",
-			buildClaimPayload(claim, process.env.APP_BASE_URL),
-		);
 		if (claim.status !== "submitted" || auto.length === 0) continue;
 		for (const { connectionId } of auto) {
 			try {
@@ -574,16 +567,6 @@ export async function syncPaidClaims() {
 			);
 		if (claim.status === "paid" || claim.status === "void") continue;
 		paid += 1;
-		const [updated] = await db
-			.select()
-			.from(claims)
-			.where(and(eq(claims.id, claim.id), eq(claims.ownerId, row.ownerId)));
-		if (updated)
-			await emitLedgerWebhook(
-				row.ownerId,
-				"claim.paid",
-				buildClaimPayload(updated, process.env.APP_BASE_URL),
-			);
 		await notifyOwner(row.ownerId, {
 			alert: "claimPaid",
 			type: "claim.paid",

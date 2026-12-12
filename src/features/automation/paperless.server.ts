@@ -51,17 +51,25 @@ export async function afterDocumentStored(ownerId: string, documentId: string) {
 			return { queued: 0 };
 		const sources = await pushSources(ownerId);
 		if (sources.length === 0) return { queued: 0 };
-		const { sendJob } = await import("#/integrations/jobs/client.server");
+		const { sendJobInTransaction } = await import(
+			"#/integrations/jobs/client.server"
+		);
 		let queued = 0;
 		for (const source of sources) {
-			const [row] = await db
-				.insert(paperlessPushes)
-				.values({ sourceId: source.id, documentId, ownerId })
-				.onConflictDoNothing()
-				.returning({ sourceId: paperlessPushes.sourceId });
-			if (!row) continue;
-			await sendJob("paperless.push", { sourceId: source.id, documentId });
-			queued += 1;
+			const created = await db.transaction(async (tx) => {
+				const [row] = await tx
+					.insert(paperlessPushes)
+					.values({ sourceId: source.id, documentId, ownerId })
+					.onConflictDoNothing()
+					.returning({ sourceId: paperlessPushes.sourceId });
+				if (!row) return false;
+				await sendJobInTransaction(tx, "paperless.push", {
+					sourceId: source.id,
+					documentId,
+				});
+				return true;
+			});
+			if (created) queued += 1;
 		}
 		return { queued };
 	} catch {

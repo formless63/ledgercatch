@@ -166,12 +166,20 @@ export const jobRegistry = {
 			retryLimit: 3,
 			retryBackoff: true,
 		},
-		handler: async (payload) => {
-			const startedAt = new Date();
-			const result = await handleCaptureProcess(payload);
-			// Webhooks, alerts and budget evaluation never fail the capture job.
-			await afterCaptureProcessed(payload.captureId, startedAt).catch(() => {});
-			return result;
+		handler: async (payload, context) => {
+			try {
+				const result = await handleCaptureProcess(payload);
+				await afterCaptureProcessed(payload.captureId).catch(() => {});
+				return result;
+			} catch (error) {
+				if (context && context.retryCount >= (context.retryLimit ?? 3)) {
+					const { failPendingCapture } = await import(
+						"#/features/ledger/maintenance.server"
+					);
+					await failPendingCapture(payload.captureId, context.id);
+				}
+				throw error;
+			}
 		},
 	}),
 	"exports.push": defineJob({
@@ -184,9 +192,12 @@ export const jobRegistry = {
 			retryBackoff: true,
 			retryDelayMax: 3_600,
 		},
-		handler: async (payload) => {
+		handler: async (payload, context) => {
 			try {
-				return await handleExportPush(payload);
+				return await handleExportPush(
+					payload,
+					!!context && context.retryCount >= (context.retryLimit ?? 5),
+				);
 			} finally {
 				await afterExportPushed(payload.exportId).catch(() => {});
 			}

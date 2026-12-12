@@ -31,6 +31,7 @@ import {
 import { auditEvents } from "#/integrations/audit-log/schema";
 import { auth } from "#/lib/auth";
 import { getApplicationStorage } from "#/lib/storage.server";
+import { buildClaimPayload } from "../automation/webhook-events";
 import { exactMinor } from "./amount";
 import { requeueCapture } from "./captures.server";
 import { orderIdentityForOwner } from "./identity.server";
@@ -50,7 +51,7 @@ import type {
 	ruleInput,
 } from "./inputs";
 import { audit, recomputeAllocations, type Tx } from "./orders.server";
-import { afterClaims, emitClaimPaid, emitOrderEvent } from "./outbound.server";
+import { afterClaims, emitOrderEvent } from "./outbound.server";
 import { applyRulesToInbox, loadRuleSubject } from "./process.server";
 import { evaluateRules, ruleMatches } from "./rules";
 import {
@@ -62,6 +63,8 @@ import {
 	connections,
 	documents,
 	entities,
+	exportAttempts,
+	exportReceipts,
 	exports,
 	orderCaptures,
 	orderItems,
@@ -70,6 +73,7 @@ import {
 	rules,
 	shipments,
 } from "./schema";
+import { recordOrderCreated, recordTransition } from "./transitions.server";
 
 export async function requireUser() {
 	// Lazy: worker bundles reuse the *ForOwner cores without the request runtime.
@@ -403,6 +407,8 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 		.where(and(eq(orders.id, orderId), eq(orders.ownerId, user.id)));
 	if (!order) throw new Error("NOT_FOUND");
 	const [
+		attemptRows,
+		receiptRows,
 		items,
 		shipmentRows,
 		allocationRows,
@@ -411,6 +417,34 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 		history,
 		exportRows,
 	] = await Promise.all([
+		db
+			.select()
+			.from(exportAttempts)
+			.where(
+				and(
+					eq(exportAttempts.ownerId, ownerId),
+					eq(exportAttempts.orderId, orderId),
+				),
+			)
+			.orderBy(desc(exportAttempts.createdAt)),
+		db
+			.select({
+				attemptId: exportReceipts.attemptId,
+				reference: exportReceipts.reference,
+				remoteId: exportReceipts.remoteId,
+			})
+			.from(exportReceipts)
+			.innerJoin(
+				exportAttempts,
+				eq(exportAttempts.id, exportReceipts.attemptId),
+			)
+			.where(
+				and(
+					eq(exportReceipts.ownerId, ownerId),
+					eq(exportAttempts.ownerId, ownerId),
+					eq(exportAttempts.orderId, orderId),
+				),
+			),
 		db
 			.select()
 			.from(orderItems)
@@ -474,6 +508,9 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 		db
 			.select({
 				id: exports.id,
+				attemptId: exports.attemptId,
+				currency: exports.currency,
+				reviewedAt: exports.reviewedAt,
 				allocationId: exports.allocationId,
 				entityId: exports.entityId,
 				amountMinor: exports.amountMinor,
@@ -488,7 +525,9 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 			})
 			.from(exports)
 			.innerJoin(connections, eq(connections.id, exports.connectionId))
-			.where(eq(exports.orderId, orderId)),
+			.where(
+				and(eq(connections.ownerId, ownerId), eq(exports.orderId, orderId)),
+			),
 	]);
 	return {
 		order: {
@@ -525,6 +564,32 @@ export async function getOrderForOwner(ownerId: string, orderId: string) {
 			createdAt: event.createdAt.toISOString(),
 		})),
 		exports: exportRows.map((e) => ({
+			requests: attemptRows
+				.filter((row) => row.exportId === e.id)
+				.map((row) => ({
+					reference: row.reference,
+					destination: row.snapshot.destinationName,
+					currency: row.currency,
+					grossMinor: row.grossMinor,
+					amountMinor: row.amountMinor,
+					files: row.snapshot.documents.map((doc) => doc.fileName),
+					categories: row.snapshot.categories.map(
+						({ categoryId, name, amountMinor }, i) => ({
+							categoryId,
+							name,
+							amountMinor,
+							remoteId:
+								receiptRows.find(
+									(r) =>
+										r.attemptId === row.id &&
+										r.reference ===
+											(row.snapshot.categories.length === 1
+												? row.reference
+												: `${row.reference}-${i + 1}`),
+								)?.remoteId ?? null,
+						}),
+					),
+				})),
 			...e,
 			sentAt: e.sentAt?.toISOString() ?? null,
 		})),
@@ -718,6 +783,7 @@ export async function createManualOrderForOwner(
 				})),
 			);
 		await recomputeAllocations(tx, row.id);
+		await recordOrderCreated(tx, ownerId, row.id);
 		await audit(
 			tx,
 			{ type: "user", id: user.id },
@@ -987,9 +1053,16 @@ export async function createClaimForOwner(
 					reference: input.reference ?? null,
 					notes: input.notes ?? null,
 				})
-				.returning({ id: claims.id });
+				.returning();
 			if (!claim) throw new Error("Claim insert failed");
 			created.push(claim.id);
+			await recordTransition(
+				tx,
+				ownerId,
+				"claim.created",
+				claim.id,
+				buildClaimPayload(claim, process.env.APP_BASE_URL),
+			);
 			for (const row of group) {
 				const { id, payingEntityId, paymentMethodId, ...values } = row;
 				if (!paymentMethodId || payingEntityId !== payerEntityId)
@@ -1078,6 +1151,20 @@ export async function setClaimStatusForOwner(
 				...(input.status === "submitted" ? { submittedAt: new Date() } : {}),
 			})
 			.where(and(eq(claims.id, claim.id), eq(claims.ownerId, user.id)));
+		if (claim.status !== "paid" && input.status === "paid") {
+			const [paid] = await tx
+				.select()
+				.from(claims)
+				.where(and(eq(claims.id, claim.id), eq(claims.ownerId, ownerId)));
+			if (paid)
+				await recordTransition(
+					tx,
+					ownerId,
+					"claim.paid",
+					`${claim.id}:${paid.paidAt?.toISOString()}`,
+					buildClaimPayload(paid, process.env.APP_BASE_URL),
+				);
+		}
 		if (linked.length > 0)
 			await tx
 				.update(allocations)
@@ -1129,7 +1216,7 @@ export async function setClaimStatusForOwner(
 			);
 		}
 	});
-	if (input.status === "paid") void emitClaimPaid(user.id, input.id);
+
 	return { ok: true };
 }
 

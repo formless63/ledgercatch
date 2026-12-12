@@ -158,16 +158,28 @@ export const getConnectionOptions = createServerFn({ method: "POST" })
 	.handler(async ({ data }) =>
 		(await exportsModule()).connectionOptions(data.id),
 	);
+const exportSelection = z.object({
+	allocationIds: z.array(z.string().uuid()).max(500).optional(),
+	orderIds: z.array(z.string().uuid()).max(500).optional(),
+	connectionId: z.string().uuid().optional(),
+	force: z.boolean().optional(),
+});
+export const previewExports = createServerFn({ method: "POST" })
+	.validator(exportSelection)
+	.handler(async ({ data }) => (await exportsModule()).previewExports(data));
 export const queueExports = createServerFn({ method: "POST" })
+	.validator(exportSelection.extend({ previewHash: z.string().length(64) }))
+	.handler(async ({ data }) => (await exportsModule()).queueExports(data));
+export const confirmExportReversed = createServerFn({ method: "POST" })
 	.validator(
 		z.object({
-			allocationIds: z.array(z.string().uuid()).max(500).optional(),
-			orderIds: z.array(z.string().uuid()).max(500).optional(),
-			connectionId: z.string().uuid().optional(),
-			force: z.boolean().optional(),
+			id: z.string().uuid(),
+			attemptId: z.string().uuid().nullable(),
 		}),
 	)
-	.handler(async ({ data }) => (await exportsModule()).queueExports(data));
+	.handler(async ({ data }) =>
+		(await exportsModule()).confirmExportReversed(data.id, data.attemptId),
+	);
 
 /* insights */
 export const getInsights = createServerFn({ method: "POST" })
