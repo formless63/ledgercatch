@@ -41,6 +41,7 @@ import { Route as ApiOpsSummaryRouteImport } from './routes/api/ops/summary'
 import { Route as ApiV1CapturesRouteImport } from './routes/api/v1/captures'
 import { Route as ApiV1DocumentsRouteImport } from './routes/api/v1/documents'
 import { Route as ApiV1ExportsRouteImport } from './routes/api/v1/exports'
+import { Route as ApiV1FiledAllocationsRouteImport } from './routes/api/v1/filed-allocations'
 import { Route as ApiV1InsightsRouteImport } from './routes/api/v1/insights'
 import { Route as ApiV1MeRouteImport } from './routes/api/v1/me'
 import { Route as ApiV1ReimbursementsRouteImport } from './routes/api/v1/reimbursements'
@@ -250,6 +251,11 @@ const ApiV1DocumentsRoute = ApiV1DocumentsRouteImport.update({
 const ApiV1ExportsRoute = ApiV1ExportsRouteImport.update({
   id: '/api/v1/exports',
   path: '/api/v1/exports',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiV1FiledAllocationsRoute = ApiV1FiledAllocationsRouteImport.update({
+  id: '/api/v1/filed-allocations',
+  path: '/api/v1/filed-allocations',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiV1InsightsRoute = ApiV1InsightsRouteImport.update({
@@ -550,6 +556,7 @@ export interface FileRoutesByFullPath {
   '/api/v1/captures': typeof ApiV1CapturesRouteWithChildren
   '/api/v1/documents': typeof ApiV1DocumentsRouteWithChildren
   '/api/v1/exports': typeof ApiV1ExportsRoute
+  '/api/v1/filed-allocations': typeof ApiV1FiledAllocationsRoute
   '/api/v1/insights': typeof ApiV1InsightsRoute
   '/api/v1/me': typeof ApiV1MeRoute
   '/api/v1/reimbursements': typeof ApiV1ReimbursementsRoute
@@ -631,6 +638,7 @@ export interface FileRoutesByTo {
   '/api/v1/captures': typeof ApiV1CapturesRouteWithChildren
   '/api/v1/documents': typeof ApiV1DocumentsRouteWithChildren
   '/api/v1/exports': typeof ApiV1ExportsRoute
+  '/api/v1/filed-allocations': typeof ApiV1FiledAllocationsRoute
   '/api/v1/insights': typeof ApiV1InsightsRoute
   '/api/v1/me': typeof ApiV1MeRoute
   '/api/v1/reimbursements': typeof ApiV1ReimbursementsRoute
@@ -716,6 +724,7 @@ export interface FileRoutesById {
   '/api/v1/captures': typeof ApiV1CapturesRouteWithChildren
   '/api/v1/documents': typeof ApiV1DocumentsRouteWithChildren
   '/api/v1/exports': typeof ApiV1ExportsRoute
+  '/api/v1/filed-allocations': typeof ApiV1FiledAllocationsRoute
   '/api/v1/insights': typeof ApiV1InsightsRoute
   '/api/v1/me': typeof ApiV1MeRoute
   '/api/v1/reimbursements': typeof ApiV1ReimbursementsRoute
@@ -802,6 +811,7 @@ export interface FileRouteTypes {
     | '/api/v1/captures'
     | '/api/v1/documents'
     | '/api/v1/exports'
+    | '/api/v1/filed-allocations'
     | '/api/v1/insights'
     | '/api/v1/me'
     | '/api/v1/reimbursements'
@@ -883,6 +893,7 @@ export interface FileRouteTypes {
     | '/api/v1/captures'
     | '/api/v1/documents'
     | '/api/v1/exports'
+    | '/api/v1/filed-allocations'
     | '/api/v1/insights'
     | '/api/v1/me'
     | '/api/v1/reimbursements'
@@ -967,6 +978,7 @@ export interface FileRouteTypes {
     | '/api/v1/captures'
     | '/api/v1/documents'
     | '/api/v1/exports'
+    | '/api/v1/filed-allocations'
     | '/api/v1/insights'
     | '/api/v1/me'
     | '/api/v1/reimbursements'
@@ -1038,6 +1050,7 @@ export interface RootRouteChildren {
   ApiV1CapturesRoute: typeof ApiV1CapturesRouteWithChildren
   ApiV1DocumentsRoute: typeof ApiV1DocumentsRouteWithChildren
   ApiV1ExportsRoute: typeof ApiV1ExportsRoute
+  ApiV1FiledAllocationsRoute: typeof ApiV1FiledAllocationsRoute
   ApiV1InsightsRoute: typeof ApiV1InsightsRoute
   ApiV1MeRoute: typeof ApiV1MeRoute
   ApiV1ReimbursementsRoute: typeof ApiV1ReimbursementsRoute
@@ -1292,6 +1305,13 @@ declare module '@tanstack/react-router' {
       path: '/api/v1/exports'
       fullPath: '/api/v1/exports'
       preLoaderRoute: typeof ApiV1ExportsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/v1/filed-allocations': {
+      id: '/api/v1/filed-allocations'
+      path: '/api/v1/filed-allocations'
+      fullPath: '/api/v1/filed-allocations'
+      preLoaderRoute: typeof ApiV1FiledAllocationsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/v1/insights': {
@@ -1805,6 +1825,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiV1CapturesRoute: ApiV1CapturesRouteWithChildren,
   ApiV1DocumentsRoute: ApiV1DocumentsRouteWithChildren,
   ApiV1ExportsRoute: ApiV1ExportsRoute,
+  ApiV1FiledAllocationsRoute: ApiV1FiledAllocationsRoute,
   ApiV1InsightsRoute: ApiV1InsightsRoute,
   ApiV1MeRoute: ApiV1MeRoute,
   ApiV1ReimbursementsRoute: ApiV1ReimbursementsRoute,
@@ -1839,13 +1860,3 @@ const rootRouteChildren: RootRouteChildren = {
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
   ._addFileTypes<FileRouteTypes>()
-
-import type { getRouter } from './router.tsx'
-import type { startInstance } from './start.ts'
-declare module '@tanstack/react-start' {
-  interface Register {
-    ssr: true
-    router: Awaited<ReturnType<typeof getRouter>>
-    config: Awaited<ReturnType<typeof startInstance.getOptions>>
-  }
-}

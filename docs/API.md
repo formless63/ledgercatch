@@ -9,3 +9,9 @@ Money uses integer minor units at the ledger boundary. Capture requests accept s
 `GET /api/v1/orders` accepts `categoryId=<UUID>` or `categoryId=uncategorized` for orders with no order-level category. It combines with existing owner-scoped filters and pagination; item category overrides do not change the order-level filter. Recorded payment entries currently use the authenticated application UI and are not a public payment API.
 
 The Insights REST and MCP operations share the [month-end calculation](LEDGER-INTEGRITY.md#month-end-review). For an entity filter, store totals, order counts, missing evidence and gross amounts follow allocations, including secondary allocations. Whole-order tax, recorded payments and confirmed charges are null in that scope. Amounts remain in their original currencies. A missing currency is separate from USD. Use the unpaginated aggregate response for totals. The claims list reports the full filtered count even beyond the last page.
+
+## Filed allocations
+
+With ledger read access, GET `/api/v1/filed-allocations?entityId=<uuid>` returns up to 100 filed orders for that entity. Pass `next` as `after` until null. Each page is a repeatable read. Rescan for edits and removals. Follow former order IDs in aliases after a merge. Amounts are integer minor units. Gross includes allocated charges. Refunds are incremental shares in date and ID order, including pending shares. Only refunded amounts reduce spend. A missing source currency remains unknown.
+
+Receipt identifiers represent attached invoices or receipts only. No file contents are returned. Mixed orders omit those identifiers, the instrument ID and confirmed positive charges. Confirmed amounts require matching instrument and currency and are reconciliation hints only.

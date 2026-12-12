@@ -456,3 +456,57 @@ export const documentUploadResponse = z.object({
 	duplicate: z.boolean(),
 	orderId: z.string().nullable(),
 });
+export const filedQuery = z.object({
+	entityId: z.uuid(),
+	after: z.uuid().optional(),
+});
+const filedMinor = z.number().int();
+export const filedResponse = z.strictObject({
+	next: z.uuid().nullable(),
+	rows: z.array(
+		z.strictObject({
+			entityId: z.uuid(),
+			allocationId: z.uuid(),
+			orderId: z.uuid(),
+			aliases: z.array(z.uuid()),
+			reference: z.string(),
+			source: z.string(),
+			date: z.iso.date().nullable(),
+			status: z.string(),
+			currency: z.string().nullable(),
+			gross: filedMinor,
+			notes: z.string().nullable(),
+			categories: z.array(
+				z.strictObject({
+					categoryId: z.uuid().nullable(),
+					amountMinor: filedMinor,
+					label: z.string().nullable(),
+				}),
+			),
+			lines: z.array(
+				z.strictObject({
+					id: z.uuid(),
+					title: z.string(),
+					sku: z.string().nullable(),
+					quantity: z.number(),
+					categoryId: z.uuid().nullable(),
+					totalMinor: filedMinor.nullable(),
+				}),
+			),
+			refunds: z.array(
+				z.strictObject({
+					id: z.uuid(),
+					date: z.iso.date().nullable(),
+					amount: filedMinor,
+					status: z.string(),
+				}),
+			),
+			mixed: z.boolean(),
+			receipts: z.array(z.uuid()),
+			instrument: z.uuid().nullable(),
+			reimbursement: z.string(),
+			confirmed: filedMinor.nullable(),
+			refundMismatch: z.boolean(),
+		}),
+	),
+});

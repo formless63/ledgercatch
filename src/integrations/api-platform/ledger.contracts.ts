@@ -115,6 +115,20 @@ function op(definition: {
 export const ledgerApiOperations: ApiOperation[] = [
 	op({
 		method: "GET",
+		path: "/api/v1/filed-allocations",
+		operationId: "listFiledAllocations",
+		summary: "Read filed allocations for one entity",
+		description:
+			"Page by order UUID. Includes allocated refunds and scoped lines. Excludes mixed receipt and payment metadata.",
+		tag: "Ledger orders",
+		permissions: READ,
+		queryParams: s.filedQuery,
+		ok: {
+			200: { description: "Filed allocation page", schema: s.filedResponse },
+		},
+	}),
+	op({
+		method: "GET",
 		path: "/api/v1/me",
 		operationId: "getMe",
 		summary: "Who am I (start here)",
