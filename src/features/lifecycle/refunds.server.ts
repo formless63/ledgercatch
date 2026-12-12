@@ -51,7 +51,12 @@ async function flagDownstream(tx: Tx, orderId: string) {
 	await tx
 		.update(exports)
 		.set({ status: "stale", error: "Refund recorded after export" })
-		.where(and(eq(exports.orderId, orderId), eq(exports.status, "sent")));
+		.where(
+			and(
+				eq(exports.orderId, orderId),
+				inArray(exports.status, ["sent", "queued", "sending", "failed"]),
+			),
+		);
 	const claimed = await tx
 		.select({ claimId: allocations.claimId })
 		.from(allocations)

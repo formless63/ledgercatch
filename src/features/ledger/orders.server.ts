@@ -470,6 +470,40 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 				"Resolve the submitted or paid reimbursement before changing this allocation.",
 			);
 	}
+	for (const prior of existing) {
+		const next = computed.find((c) => c.entityId === prior.entityId);
+		if (
+			next &&
+			prior.amountMinor === next.amountMinor &&
+			prior.currency === next.currency &&
+			prior.categoryId === next.categoryId &&
+			prior.reimbursable === next.reimbursable &&
+			(!prior.categoryBreakdown ||
+				prior.categoryBreakdown.every((p) =>
+					next.categoryBreakdown.some(
+						(n) =>
+							p.categoryId === n.categoryId && p.amountMinor === n.amountMinor,
+					),
+				))
+		)
+			continue;
+		await tx
+			.update(exports)
+			.set({
+				orderId,
+				entityId: prior.entityId,
+				status: "stale",
+				error: next
+					? "Allocation changed. Check the remote posting."
+					: "Allocation removed. Check the remote posting.",
+			})
+			.where(
+				and(
+					eq(exports.allocationId, prior.id),
+					inArray(exports.status, ["sent", "queued", "sending", "failed"]),
+				),
+			);
+	}
 	const keep = computed.map((row) => row.entityId);
 	if (keep.length === 0) {
 		await tx.delete(allocations).where(eq(allocations.orderId, orderId));
@@ -483,21 +517,7 @@ export async function recomputeAllocations(tx: Tx, orderId: string) {
 				notInArray(allocations.entityId, keep),
 			),
 		);
-	const previousAmounts = new Map(existing.map((row) => [row.entityId, row]));
 	for (const row of computed) {
-		const previous = previousAmounts.get(row.entityId);
-		if (previous && previous.amountMinor !== row.amountMinor) {
-			// Downstream snapshots no longer match: flag them instead of silently drifting.
-			await tx
-				.update(exports)
-				.set({ status: "stale", error: "Order amount changed after export" })
-				.where(
-					and(
-						eq(exports.allocationId, previous.id),
-						eq(exports.status, "sent"),
-					),
-				);
-		}
 		await tx
 			.insert(allocations)
 			.values({ orderId, ...row })

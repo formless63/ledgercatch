@@ -6,20 +6,8 @@
 import { and, eq, gte } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "#/db";
-import {
-	captures,
-	connections,
-	exports,
-	orderCaptures,
-	orders,
-} from "#/features/ledger/schema";
 import { notifications } from "#/integrations/notifications/schema";
-import {
-	buildCapturePayload,
-	buildExportPayload,
-	buildOrderPayload,
-} from "./webhook-events";
-
+import { captures, connections, exports } from "../ledger/schema";
 export const automationTickPayload = z.object({}).passthrough();
 export const budgetsEvaluatePayload = z.object({
 	ownerId: z.string().min(1).max(128),
@@ -28,8 +16,6 @@ export const paperlessPushPayload = z.object({
 	sourceId: z.string().uuid(),
 	documentId: z.string().uuid(),
 });
-
-const baseUrl = () => process.env.APP_BASE_URL;
 
 /** Hourly: due digests, budget period sweep, Invoice Ninja paid-claim sync. */
 export async function handleAutomationTick() {
@@ -98,23 +84,17 @@ async function notifiedRecently(
 	return !!row;
 }
 
-/** After `captures.process`: order.created / capture.failed webhooks, alerts, budgets. */
+/** After `captures.process`: alerts, budgets. */
 export async function afterCaptureProcessed(
 	captureId: string,
-	startedAt: Date,
+	_startedAt?: Date,
 ) {
 	const [capture] = await db
 		.select()
 		.from(captures)
 		.where(eq(captures.id, captureId));
 	if (!capture) return;
-	const { emitLedgerWebhook } = await import("./webhooks.server");
 	if (capture.status === "failed") {
-		await emitLedgerWebhook(
-			capture.ownerId,
-			"capture.failed",
-			buildCapturePayload(capture, baseUrl()),
-		);
 		if (!(await notifiedRecently(capture.ownerId, "capture.failed", 60))) {
 			const { notifyOwner } = await import("./notify.server");
 			await notifyOwner(capture.ownerId, {
@@ -128,27 +108,11 @@ export async function afterCaptureProcessed(
 		}
 		return;
 	}
-	const created = await db
-		.select({ order: orders })
-		.from(orderCaptures)
-		.innerJoin(orders, eq(orders.id, orderCaptures.orderId))
-		.where(
-			and(
-				eq(orderCaptures.captureId, captureId),
-				gte(orders.firstSeenAt, new Date(startedAt.getTime() - 1_000)),
-			),
-		);
-	for (const { order } of created)
-		await emitLedgerWebhook(
-			capture.ownerId,
-			"order.created",
-			buildOrderPayload(order, baseUrl()),
-		);
 	if (capture.status === "parsed")
 		await queueBudgetEvaluation(capture.ownerId).catch(() => {});
 }
 
-/** After `exports.push`: export.sent / export.failed webhooks and failure alert. */
+/** After `exports.push`: failure alert. */
 export async function afterExportPushed(exportId: string) {
 	const [row] = await db
 		.select({
@@ -162,12 +126,6 @@ export async function afterExportPushed(exportId: string) {
 	if (!row) return;
 	const status = row.export.status;
 	if (status !== "sent" && status !== "failed") return;
-	const { emitLedgerWebhook } = await import("./webhooks.server");
-	await emitLedgerWebhook(
-		row.ownerId,
-		status === "sent" ? "export.sent" : "export.failed",
-		buildExportPayload(row.export),
-	);
 	if (
 		status === "failed" &&
 		!(await notifiedRecently(row.ownerId, "export.failed", 60))
@@ -182,4 +140,22 @@ export async function afterExportPushed(exportId: string) {
 			metadata: { exportId: row.export.id },
 		}).catch(() => null);
 	}
+}
+
+export async function alertStalledCaptures(
+	ownerId: string,
+	receivedAt: Date,
+	count: number,
+) {
+	if (await notifiedRecently(ownerId, "capture.stalled", 60)) return;
+	const { notifyOwner } = await import("./notify.server");
+	const minutes = Math.floor((Date.now() - receivedAt.getTime()) / 60000);
+	await notifyOwner(ownerId, {
+		alert: "captureFailures",
+		type: "capture.stalled",
+		title: "Captures waiting for processing",
+		body: `${count} pending. Oldest received ${minutes} minutes ago. Check worker health and the capture queue.`,
+		link: "/app/captures",
+		metadata: { count, minutes },
+	});
 }

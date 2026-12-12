@@ -592,6 +592,9 @@ export const exports = pgTable(
 			onDelete: "set null",
 		}),
 		amountMinor: bigint("amount_minor", { mode: "number" }),
+		currency: text("currency"),
+		attemptId: uuid("attempt_id"),
+		reviewedAt: ts("reviewed_at"),
 		status: text("status", { enum: EXPORT_STATUSES })
 			.notNull()
 			.default("queued"),
@@ -609,5 +612,90 @@ export const exports = pgTable(
 			t.connectionId,
 			t.allocationId,
 		),
+	],
+);
+
+export type ExportSnapshot = {
+	destination: string;
+	destinationName: string;
+	orderRef: string;
+	vendorName: string;
+	date: string;
+	paymentAccountId?: string;
+	reimbursable: boolean;
+	mixed: boolean;
+	categories: Array<
+		CategoryAmount & {
+			name: string | null;
+			expenseAccountId?: string;
+			lineSummary: string[];
+		}
+	>;
+	documents: Array<{
+		id: string;
+		fileName: string;
+		contentType: string;
+		sizeBytes: number;
+		sha256: string;
+		kind: string;
+	}>;
+};
+
+/** Immutable accepted request. IDs remain usable after live rows are detached. */
+export const exportAttempts = pgTable(
+	"export_attempts",
+	{
+		id: uuid("id").primaryKey().defaultRandom(),
+		ownerId: owner(),
+		exportId: uuid("export_id").notNull(),
+		connectionId: uuid("connection_id").notNull(),
+		orderId: uuid("order_id").notNull(),
+		entityId: uuid("entity_id").notNull(),
+		allocationId: uuid("allocation_id").notNull(),
+		currency: text("currency").notNull(),
+		amountMinor: money("amount_minor").notNull(),
+		grossMinor: money("gross_minor").notNull(),
+		provider: text("provider", { enum: CONNECTOR_PROVIDERS }).notNull(),
+		reference: text("reference").notNull(),
+		snapshot: jsonb("snapshot").$type<ExportSnapshot>().notNull(),
+		createdAt: ts("created_at").defaultNow().notNull(),
+	},
+	(t) => [
+		index("export_attempt_order").on(t.ownerId, t.orderId),
+		uniqueIndex("export_attempt_reference").on(
+			t.ownerId,
+			t.connectionId,
+			t.reference,
+		),
+	],
+);
+
+/** Verified responses checkpoint split sends without changing accepted requests. */
+export const exportReceipts = pgTable(
+	"export_receipts",
+	{
+		ownerId: owner(),
+		attemptId: uuid("attempt_id")
+			.notNull()
+			.references(() => exportAttempts.id, { onDelete: "cascade" }),
+		reference: text("reference").notNull(),
+		remoteId: text("remote_id").notNull(),
+		remoteUrl: text("remote_url"),
+		createdAt: ts("created_at").defaultNow().notNull(),
+	},
+	(t) => [primaryKey({ columns: [t.attemptId, t.reference] })],
+);
+
+export const ledgerTransitions = pgTable(
+	"ledger_transitions",
+	{
+		eventId: uuid("event_id").primaryKey(),
+		ownerId: owner(),
+		identity: text("identity").notNull(),
+		type: text("type").notNull(),
+		createdAt: ts("created_at").defaultNow().notNull(),
+	},
+	(t) => [
+		uniqueIndex("ledger_transition_identity").on(t.ownerId, t.type, t.identity),
 	],
 );

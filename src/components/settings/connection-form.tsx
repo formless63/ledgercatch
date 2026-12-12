@@ -259,6 +259,11 @@ export function ConnectionForm({
 					</div>
 				)}
 			</fieldset>
+			<p className="rounded border border-amber-500/40 p-2 text-xs">
+				Exports can include complete receipts showing other entities’ items.
+				Enable this destination only for authorized recipients. Review the files
+				before sending.
+			</p>
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<label className="flex items-center gap-1.5 text-xs">
 					<input

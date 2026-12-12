@@ -56,6 +56,9 @@ interface IninjaExpense {
 	id: string;
 	number?: string;
 	amount?: number | string;
+	currency_id?: string | number;
+	category_id?: string | number;
+	payment_type_id?: string | number;
 	date?: string;
 	public_notes?: string;
 	private_notes?: string;
@@ -279,17 +282,6 @@ export const invoiceNinjaProvider: ConnectorProvider<
 				!e.is_deleted &&
 				`${e.public_notes ?? ""}\n${e.private_notes ?? ""}`.includes(tag),
 		);
-		if (mine) {
-			return {
-				status: "duplicate",
-				exact: true,
-				remoteId: mine.id,
-				remoteUrl: webUrl(ctx, mine.id),
-				reason: `Already exported as Invoice Ninja expense ${mine.number ?? mine.id}`,
-				warnings,
-			};
-		}
-
 		// 2. Currency id.
 		const statics = await getStatics(ctx);
 		const code = payload.currency.toUpperCase();
@@ -301,6 +293,38 @@ export const invoiceNinjaProvider: ConnectorProvider<
 				"unsupported",
 				`Invoice Ninja does not know currency ${code}`,
 			);
+		}
+
+		if (mine) {
+			const canonical = (v: unknown) => {
+				const raw = String(v);
+				if (!/^\d+(?:\.\d+)?$/.test(raw)) return null;
+				const [whole, fraction = ""] = raw.split(".");
+				return `${String(BigInt(whole ?? "0"))}.${fraction.replace(/0+$/, "")}`;
+			};
+			const exact =
+				canonical(mine.amount) !== null &&
+				canonical(mine.amount) === canonical(payload.amount) &&
+				String(mine.currency_id) === String(currency.id) &&
+				mine.date === payload.date &&
+				mine.transaction_reference === payload.orderRef &&
+				(!payload.expenseAccountId ||
+					String(mine.category_id) === payload.expenseAccountId) &&
+				(!payload.paymentAccountId ||
+					String(mine.payment_type_id) === payload.paymentAccountId);
+			if (!exact || payload.documents.length)
+				warnings.push(
+					"Verify the existing remote expense and receipt attachments before continuing.",
+				);
+
+			return {
+				status: "duplicate",
+				exact,
+				remoteId: mine.id,
+				remoteUrl: webUrl(ctx, mine.id),
+				reason: `Already exported as Invoice Ninja expense ${mine.number ?? mine.id}`,
+				warnings,
+			};
 		}
 
 		// 3. Vendor (exact name match, else create).
