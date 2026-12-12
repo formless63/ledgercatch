@@ -15,6 +15,7 @@ import {
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { browser } from "wxt/browser";
+import { unresolvedPage } from "@/background/outbox";
 import { appName, buildFingerprint, extensionVersion } from "@/lib/app";
 import { sendToBackground } from "@/lib/messaging";
 import { isConfigured, saveSettings, destination } from "@/lib/settings";
@@ -75,9 +76,14 @@ export function App() {
 	const configured = settings ? isConfigured(settings) : false;
 	const scope = settings ? destination(settings) : "";
 	const rateLimit = useStoredState("rateLimit");
-	const [inspect, setInspect] = useState("");
+	const [preview, setPreview] = useState<{ scope: string; text: string } | null>(null);
+	const inspect = preview?.scope === scope ? preview.text : "";
+	const inspectItem = (id: string) =>
+		void sendToBackground("outbox/inspect", { id, scope })
+			.then((text) => setPreview({ scope, text }))
+			.catch((e) => setPreview({ scope, text: errorMessage(e) }));
 	useEffect(() => {
-		setInspect("");
+		setPreview(null);
 		setNote("");
 		setFlash(null);
 	}, [scope]);
@@ -137,6 +143,7 @@ export function App() {
 		void run("invoices", async () => {
 			const granted = !needsPrint || ((await canPrintToPdf()) && settings?.printInvoicesToPdf !== false);
 			await sendToBackground("invoices/save", {
+				scope,
 				tabId: tab.tabId,
 				source: tab.source,
 				pageUrl: tab.url,
@@ -151,6 +158,11 @@ export function App() {
 		});
 	};
 
+	const retryItem = (id: string) =>
+		void run("retry", async () => {
+			await sendToBackground("outbox/retry", { id, scope });
+			return { tone: "ok", text: "Retry requested. Check delivery status." };
+		});
 	const onRetry = () =>
 		run("retry", async () => {
 			await sendToBackground("outbox/retry", null);
@@ -411,7 +423,23 @@ export function App() {
 					<Stat label="Accepted today" value={sentToday} tone={sentToday > 0 ? "ok" : undefined} />
 					<Stat label="Errors" value={errorCount} tone={errorCount > 0 ? "bad" : undefined} />
 				</div>
+				{scope && (
+					<Unresolved
+						key={scope}
+						scope={scope}
+						updated={summary.updatedAt}
+						busy={busy !== null || !!settings?.paused}
+						inspect={inspectItem}
+						retry={retryItem}
+					/>
+				)}
 			</Panel>
+			{inspect && (
+				<Panel title="Local upload preview">
+					<Button onClick={() => setPreview(null)}>Close</Button>
+					<pre className="max-h-44 overflow-auto whitespace-pre-wrap break-all text-[10px]">{inspect}</pre>
+				</Panel>
+			)}
 
 			{configured && (enrichment.pending > 0 || enrichment.running || enrichment.lastRun) && (
 				<Panel
@@ -451,13 +479,6 @@ export function App() {
 					</div>
 				</Panel>
 			)}
-
-			{inspect && (
-				<Panel title="Local upload preview">
-					<Button onClick={() => setInspect("")}>Close</Button>
-					<pre className="max-h-44 overflow-auto whitespace-pre-wrap break-all text-[10px]">{inspect}</pre>
-				</Panel>
-			)}
 			<Panel title={`Recent (${history.length})`}>
 				{history.length === 0 ? (
 					<span className="text-[12px] text-muted">
@@ -471,11 +492,8 @@ export function App() {
 								entry={h}
 								now={now}
 								server={settings?.serverUrl ?? ""}
-								onInspect={() =>
-									void sendToBackground("outbox/inspect", { id: h.id })
-										.then(setInspect)
-										.catch((e) => setInspect(errorMessage(e)))
-								}
+								onInspect={() => inspectItem(h.id)}
+								onRetry={() => retryItem(h.id)}
 							/>
 						))}
 					</ul>
@@ -505,11 +523,13 @@ function HistoryRow({
 	now,
 	server,
 	onInspect,
+	onRetry,
 }: {
 	entry: HistoryEntry;
 	now: number;
 	server: string;
 	onInspect: () => void;
+	onRetry: () => void;
 }) {
 	return (
 		<li
@@ -558,7 +578,7 @@ function HistoryRow({
 								<button type="button" onClick={onInspect}>
 									Inspect
 								</button>
-								<button type="button" onClick={() => void sendToBackground("outbox/retry", { id: entry.id })}>
+								<button type="button" onClick={onRetry}>
 									Retry
 								</button>
 							</>
@@ -582,5 +602,78 @@ function HistoryRow({
 				{entry.status}
 			</span>
 		</li>
+	);
+}
+
+function Unresolved({
+	scope,
+	updated,
+	busy,
+	inspect,
+	retry,
+}: {
+	scope: string;
+	updated: number;
+	busy: boolean;
+	inspect: (id: string) => void;
+	retry: (id: string) => void;
+}) {
+	const [page, setPage] = useState(0);
+	const [results, setResults] = useState<Awaited<ReturnType<typeof unresolvedPage>>>();
+	const [error, setError] = useState("");
+	useEffect(() => {
+		let active = true;
+		void unresolvedPage(scope, page)
+			.then((result) => {
+				if (!active) return;
+				setPage(result.current);
+				setResults(result);
+				setError("");
+			})
+			.catch((e) => {
+				if (active) setError(errorMessage(e));
+			});
+		return () => {
+			active = false;
+		};
+	}, [scope, page, updated]);
+	if (error) return <p role="alert">{error}</p>;
+	if (!results?.total) return null;
+	return (
+		<details className="mt-2 text-xs">
+			<summary className="cursor-pointer">All unresolved uploads ({results.total})</summary>
+			<ul aria-label="Unresolved uploads" className="max-h-48 divide-y divide-line overflow-auto">
+				{results.rows.map((row) => (
+					<li key={row.id} className="py-2">
+						<div className="break-all">{row.label}</div>
+						<div className="text-muted">
+							{new Date(row.at).toLocaleString()} · {row.status}
+						</div>
+						{row.error && <div className="break-all text-warn">{row.error}</div>}
+						<div className="flex gap-3">
+							<button type="button" onClick={() => inspect(row.id)}>
+								Inspect
+							</button>
+							<button type="button" disabled={busy} onClick={() => retry(row.id)}>
+								Retry
+							</button>
+						</div>
+					</li>
+				))}
+			</ul>
+			{results.pages > 1 && (
+				<div className="flex justify-between">
+					<button type="button" disabled={!page} onClick={() => setPage(page - 1)}>
+						Previous
+					</button>
+					<span>
+						{page + 1} / {results.pages}
+					</span>
+					<button type="button" disabled={page + 1 >= results.pages} onClick={() => setPage(page + 1)}>
+						Next
+					</button>
+				</div>
+			)}
+		</details>
 	);
 }

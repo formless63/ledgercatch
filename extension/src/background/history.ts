@@ -52,7 +52,7 @@ export async function refreshSummary(): Promise<StateShape["outboxSummary"]> {
 	const { pending, failed, ...rest } = await counts(scope);
 	const summary = { pending, failed, ...rest, updatedAt: Date.now() };
 	await setState("outboxSummary", summary, scope);
-	const paused = await getState("authPaused");
+	const paused = await getState("authPaused", scope);
 	let text = "";
 	let color: string = BADGE_COLORS.pending;
 	if (settings.recorderMode) {
