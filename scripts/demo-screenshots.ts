@@ -33,11 +33,16 @@ try {
  await page.clock.setFixedTime(new Date('2026-10-01T12:00:00Z'));
  const routes=[['inbox','/app'],['order-detail',`/app/orders/${fixture.orderId}`],['reimbursements','/app/reimbursements'],['insights','/app/insights'],['reconciliation','/app/reconcile']] as const;
  for(const [name,path] of routes){
+  if(name==='insights')await page.setViewportSize({width:1440,height:1480});
   await page.goto(base+path);await page.waitForTimeout(1200);await expect(page.getByText('Loading…',{exact:true})).toHaveCount(0,{timeout:30000});await expect(page.locator('.animate-pulse.bg-muted')).toHaveCount(0,{timeout:30000});
   await expect(page.locator('body')).not.toContainText('Something went wrong');
   await page.evaluate(()=>document.fonts.ready);
   if(name==='reconciliation')await expect(page.getByText('SYNTHETIC EXAMPLE SUPPLIES',{exact:false}).first()).toBeVisible({timeout:30000});
-  if(name==='inbox')await expect(page.getByText('DEMO-0001',{exact:false}).first()).toBeVisible({timeout:30000});
+  if(name==='inbox'){
+   await expect(page.getByText('DEMO-0001',{exact:false}).first()).toBeVisible({timeout:30000});
+   await expect(page.getByRole('region',{name:'Recorded payment summary'})).toBeVisible({timeout:30000});
+   await expect(page.getByText('Loading payments…',{exact:true})).toHaveCount(0,{timeout:30000});
+  }
   if(name==='order-detail'){
    const href=await page.locator('a[href^="/api/documents/"]').first().getAttribute('href');
    if(!href)throw new Error('Missing synthetic invoice download');
@@ -45,6 +50,7 @@ try {
    const denied=await fetch(base+href);if(denied.status!==401&&denied.status!==403)throw new Error('Anonymous document request was not denied');
   }
   await page.screenshot({path:`docs/images/${name}.png`,fullPage:true,animations:'disabled'});
+  if(name==='insights')await page.setViewportSize({width:1440,height:1000});
  }
  // Exercise a real authenticated mutation and its undo before mobile capture.
  await page.goto(base+'/app');
