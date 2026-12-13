@@ -7,7 +7,6 @@ import { WebhookEndpointsPanel } from "#/components/automation/webhook-endpoints
 import { SettingsNav } from "#/components/settings/ui";
 
 export const Route = createFileRoute("/app/settings/notifications")({
-	head: () => ({ links: [{ rel: "manifest", href: "/manifest.webmanifest" }] }),
 	component: NotificationsSettingsPage,
 });
 

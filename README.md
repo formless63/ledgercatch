@@ -1,4 +1,4 @@
-# LedgerCatch
+# <img src="public/logo.svg" width="36" height="36" align="center" alt=""> LedgerCatch
 
 A self-hosted purchase ledger for personal spending and small businesses. Capture purchases once, file them to the right entity, keep the invoice, reconcile statements, and track reimbursements.
 

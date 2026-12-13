@@ -8,6 +8,7 @@ import {
 import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
 import { Toaster } from "sonner";
 import { ColorModeSync } from "../components/theme-selector";
+import { pwaConfig } from "../integrations/pwa-offline/config";
 import TanStackQueryDevtools from "../integrations/tanstack-query/devtools";
 import { appName } from "../lib/app-name";
 import { initialColorModeScript } from "../lib/color-mode";
@@ -30,8 +31,27 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
 			{
 				title: appName,
 			},
+			{ name: "application-name", content: appName },
+			{ name: "apple-mobile-web-app-title", content: appName },
+			{ name: "theme-color", content: "#0b0f17" },
 		],
 		links: [
+			{ rel: "icon", href: "/favicon.ico", sizes: "16x16 32x32" },
+			{ rel: "icon", href: "/favicon.png", sizes: "32x32", type: "image/png" },
+			{
+				rel: "icon",
+				href: "/favicon.svg",
+				sizes: "any",
+				type: "image/svg+xml",
+			},
+			{
+				rel: "apple-touch-icon",
+				href: "/apple-touch-icon.png",
+				sizes: "180x180",
+			},
+			...(import.meta.env.PROD && !pwaConfig.retired
+				? [{ rel: "manifest", href: "/manifest.webmanifest" }]
+				: []),
 			{
 				rel: "stylesheet",
 				href: appCss,

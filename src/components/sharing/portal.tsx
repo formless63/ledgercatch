@@ -13,6 +13,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { Brand } from "#/components/app/brand";
 import {
 	formatBytes,
 	formatDate,
@@ -786,21 +787,14 @@ export function SharedClaims({ entityId }: { entityId: string }) {
 export function SharedShellHeader({
 	email,
 	onSignOut,
-	appLabel,
 }: {
 	email: string;
 	onSignOut: () => void;
-	appLabel: string;
 }) {
 	return (
 		<header className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-card px-3">
-			<Link to="/share" className="flex items-center gap-2">
-				<span className="grid size-6 place-items-center rounded-sm bg-primary font-mono text-[11px] font-bold text-primary-foreground">
-					<IconShare className="size-3.5" />
-				</span>
-				<span className="font-mono text-xs font-semibold uppercase tracking-[0.12em]">
-					{appLabel}
-				</span>
+			<Link to="/share" className="flex min-w-0 items-center gap-2">
+				<Brand />
 				<Tag tone="neutral">read-only</Tag>
 			</Link>
 			<div className={cn("ml-auto flex items-center gap-2")}>

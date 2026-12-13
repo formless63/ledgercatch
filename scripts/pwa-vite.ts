@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Plugin, PluginOption } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
-import { pwaConfig, publicAssets, workerFilename } from '../src/integrations/pwa-offline/config';
+import { installIcons, pwaConfig, publicAssets, workerFilename } from '../src/integrations/pwa-offline/config';
 import { validBase, validPublicPath } from '../src/integrations/pwa-offline/policy';
+import { appName } from '../src/lib/app-name';
 
 // Start shares plugin instances across separately resolved client/SSR configs.
 // Native PWA keeps its last resolved config and skips generation if that is SSR.
@@ -21,6 +22,7 @@ function clientOnly(plugin: Plugin): Plugin {
 // Fixed, reviewed files only. No glob and no auto-inclusion of public uploads or app chunks.
 export function pwaOffline(): PluginOption[] {
  if (!validBase(pwaConfig.base) || !pwaConfig.publicOfflinePaths.every(validPublicPath)) throw new Error('Invalid PWA base/public paths');
+ const name = process.env.VITE_APP_NAME?.trim() || appName;
  const entries = publicAssets.map(url => {
   const bytes = readFileSync(resolve('public', url));
   const hash = createHash('sha256').update(bytes);
@@ -36,10 +38,10 @@ export function pwaOffline(): PluginOption[] {
    injectRegister:false, registerType:'prompt', base:pwaConfig.base, scope:pwaConfig.base,
    includeAssets:[], includeManifestIcons:false, devOptions:{enabled:false},
    integration:{configureOptions(vite,options){options.outDir=vite.environments.client.build.outDir;},beforeBuildServiceWorker(options){options.injectManifest.additionalManifestEntries=[];}},
-   manifest:pwaConfig.retired ? false : {id:pwaConfig.base, name:process.env.VITE_APP_NAME || 'LedgerCatch',short_name:process.env.VITE_APP_NAME || 'LedgerCatch',description:'Purchase ledger. Account content requires a connection.', start_url:`${pwaConfig.base}app`, scope:pwaConfig.base,display:'standalone',theme_color:'#0b0f17',background_color:'#0b0f17',
+   manifest:pwaConfig.retired ? false : {id:pwaConfig.base, name,short_name:name,description:'Purchase ledger. Account content requires a connection.', start_url:`${pwaConfig.base}app`, scope:pwaConfig.base,display:'standalone',theme_color:'#0b0f17',background_color:'#0b0f17',
     shortcuts:[{name:'Capture receipt',short_name:'Capture',url:`${pwaConfig.base}app/capture`}],
     share_target:{action:`${pwaConfig.base}app/capture`,method:'POST',enctype:'multipart/form-data',params:{title:'title',text:'text',url:'url',files:[{name:'file',accept:['image/*','application/pdf','.pdf']}]}},
-    icons:publicAssets.slice(1).map((url,i)=>({src:`${pwaConfig.base}${url}`,sizes:i===0?'192x192':'512x512',type:'image/png',purpose:'any'}))},
+    icons:installIcons.map(({url,size,purpose})=>({src:`${pwaConfig.base}${url}`,sizes:`${size}x${size}`,type:'image/png',purpose}))},
    injectManifest:{globPatterns:[],rollupFormat:'iife',
     manifestTransforms:[async manifest=>{
      if(manifest.length!==0) throw new Error('Unexpected PWA precache entries');

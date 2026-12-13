@@ -24,6 +24,7 @@ import {
 	useNavigate,
 } from "@tanstack/react-router";
 import { type ReactNode, useState } from "react";
+import { Brand } from "#/components/app/brand";
 import { formatMoney, formatRelative } from "#/components/app/format";
 import { EntityDot, Kbd } from "#/components/app/primitives";
 import { NotificationBell } from "#/components/automation/NotificationBell";
@@ -31,7 +32,6 @@ import { CommandPalette } from "#/components/command-system";
 import { ThemeSelector } from "#/components/theme-selector";
 import { useBootstrap, useLedgerLive } from "#/features/ledger/hooks";
 import { getSessionUser } from "#/features/ledger/session.functions";
-import { appName } from "#/lib/app-name";
 import { authClient } from "#/lib/auth-client";
 import { safeInternalRedirect } from "#/lib/safe-redirect";
 import { cn } from "#/lib/utils";
@@ -240,21 +240,11 @@ function AppShell() {
 					>
 						<IconStack2 className="size-4" />
 					</button>
-					<Link to="/app" className="flex items-center gap-2">
-						<span className="grid size-6 place-items-center rounded-sm bg-primary font-mono text-[11px] font-bold text-primary-foreground">
-							{appName
-								.split(/\s+/)
-								.map((word) => word[0])
-								.join("")
-								.slice(0, 2)
-								.toUpperCase()}
-						</span>
-						<span className="hidden font-mono text-xs font-semibold uppercase tracking-[0.12em] sm:block">
-							{appName}
-						</span>
+					<Link to="/app" className="flex shrink-0 items-center gap-2">
+						<Brand />
 					</Link>
 					<form
-						className="relative mx-auto w-full max-w-md"
+						className="relative mx-auto w-full min-w-0 max-w-md"
 						onSubmit={(event) => {
 							event.preventDefault();
 							void navigate({

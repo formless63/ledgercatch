@@ -26,6 +26,7 @@ for (const path of [
 		.filter((x) => /\.(ts|tsx|css|html)$/.test(x))
 		.sort()
 		.map((x) => "src/" + x),
+	...readdirSync(resolve(__dirname, "public/icon")).sort().map((x) => "public/icon/" + x),
 	"../src/shared/capture.ts",
 	"bun.lock",
 	"wxt.config.ts",
@@ -70,7 +71,7 @@ export default defineConfig({
 	hooks: {
 		// WXT derives action.default_title from popup.html's <title>; use the product name.
 		"build:manifestGenerated": (_wxt, manifest) => {
-			manifest.action = { ...manifest.action, default_title: appName };
+			manifest.action = { ...manifest.action, default_title: appName, default_icon: manifest.icons };
 		},
 	},
 	zip: {

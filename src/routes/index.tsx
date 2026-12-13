@@ -4,11 +4,11 @@ import {
 	IconKey,
 	IconMail,
 	IconMailCheck,
-	IconStack2,
 } from "@tabler/icons-react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 import { z } from "zod";
+import { Brand } from "#/components/app/brand";
 import { Button, Field, Input } from "#/components/app/primitives";
 import { ThemeSelector } from "#/components/theme-selector";
 import { getSessionUser } from "#/features/ledger/session.functions";
@@ -73,14 +73,9 @@ function SignIn() {
 			</div>
 			<div className="flex flex-1 items-start justify-center px-4 pt-[12vh] pb-16">
 				<div className="w-full max-w-sm">
-					<div className="mb-6 flex items-center gap-2">
-						<span className="flex size-7 items-center justify-center rounded-sm border border-primary/40 bg-primary/10 text-primary">
-							<IconStack2 size={16} />
-						</span>
-						<h1 className="text-base font-semibold tracking-tight">
-							{appName}
-						</h1>
-					</div>
+					<h1 className="mb-3 flex items-center gap-3">
+						<Brand large />
+					</h1>
 					<p className="mb-6 text-[13px] text-muted-foreground">
 						Capture every purchase, assign it to the right entity, reclaim what
 						you're owed.

@@ -25,7 +25,6 @@ function ShareShell() {
 	return (
 		<div className="flex min-h-screen flex-col bg-background text-foreground">
 			<SharedShellHeader
-				appLabel={appName}
 				email={user.email}
 				onSignOut={async () => {
 					await authClient.signOut();

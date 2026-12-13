@@ -9,7 +9,6 @@ import {
 	IconExternalLink,
 	IconFileInvoice,
 	IconLoader2,
-	IconPackage,
 	IconRefresh,
 	IconSettings,
 } from "@tabler/icons-react";
@@ -191,8 +190,8 @@ export function App() {
 		<div className="flex w-[380px] flex-col gap-2 bg-bg p-2">
 			<header className="flex items-center justify-between gap-2 px-0.5">
 				<div className="flex min-w-0 items-center gap-1.5">
-					<IconPackage size={16} className="shrink-0 text-accent" stroke={1.75} />
-					<span className="truncate text-[13px] font-semibold">{appName()}</span>
+					<img src="/icon/128.png" width={24} height={24} alt="" className="shrink-0" />
+					<span className="truncate text-[14px] font-bold tracking-[-0.035em]">{appName()}</span>
 				</div>
 				<div className="flex items-center gap-1.5">
 					<ConnectionPill conn={conn} configured={configured} />

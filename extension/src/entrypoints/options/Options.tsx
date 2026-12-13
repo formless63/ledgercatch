@@ -3,7 +3,6 @@ import {
 	IconEye,
 	IconEyeOff,
 	IconLoader2,
-	IconPackage,
 	IconPlugConnected,
 	IconTrash,
 } from "@tabler/icons-react";
@@ -132,9 +131,9 @@ export function Options() {
 	return (
 		<div className="mx-auto flex max-w-[760px] flex-col gap-3 p-5">
 			<header className="flex items-center justify-between gap-3">
-				<div className="flex items-center gap-2">
-					<IconPackage size={20} className="text-accent" stroke={1.75} />
-					<h1 className="text-[15px] font-semibold">{appName()}</h1>
+				<div className="flex min-w-0 items-center gap-2">
+					<img src="/icon/128.png" width={28} height={28} alt="" className="shrink-0" />
+					<h1 className="truncate text-[16px] font-bold tracking-[-0.035em]">{appName()}</h1>
 					<Mono className="text-muted">
 						v{extensionVersion()} · {buildFingerprint}
 					</Mono>
