@@ -56,8 +56,13 @@ try {
  await page.getByRole('button',{name:'Undo',exact:true}).click();
  await expect(page.getByText('DEMO-0001',{exact:false}).first()).toBeVisible({timeout:30000});
  await page.setViewportSize({width:390,height:844});
- await page.goto(base+'/app/capture');await page.waitForTimeout(1200);await expect(page.getByText('Loading…',{exact:true})).toHaveCount(0,{timeout:30000});await expect(page.locator('.animate-pulse.bg-muted')).toHaveCount(0,{timeout:30000});
- await expect(page.locator('.animate-spin')).toHaveCount(0,{timeout:30000});
+ await page.goto(base+'/app/capture');
+ for(const name of ['Take photo','Choose file']){
+  const control=page.getByRole('button',{name,exact:true});
+  await expect(control).toBeVisible({timeout:30000});
+  await expect(control).toBeEnabled({timeout:30000});
+ }
+ await page.evaluate(()=>document.fonts.ready);
  await page.screenshot({path:'docs/images/mobile-capture.png',fullPage:true,animations:'disabled'});
  await context.close();
 } finally {await browser.close();}

@@ -29,6 +29,7 @@ import { formatMoney, formatRelative } from "#/components/app/format";
 import { EntityDot, Kbd } from "#/components/app/primitives";
 import { NotificationBell } from "#/components/automation/NotificationBell";
 import { CommandPalette } from "#/components/command-system";
+import { useMediaQuery } from "#/components/orders/shared";
 import { ThemeSelector } from "#/components/theme-selector";
 import { useBootstrap, useLedgerLive } from "#/features/ledger/hooks";
 import { getSessionUser } from "#/features/ledger/session.functions";
@@ -101,6 +102,7 @@ function AppShell() {
 	const bootstrap = useBootstrap();
 	useLedgerLive();
 	const [search, setSearch] = useState("");
+	const desktopSearch = useMediaQuery("(min-width: 48rem)", false);
 	const [mobileNav, setMobileNav] = useState(false);
 	const counts = bootstrap.data?.counts;
 	const pending = counts?.pendingReimbursement ?? [];
@@ -231,7 +233,7 @@ function AppShell() {
 				]}
 			/>
 			<div className="flex h-screen flex-col bg-background text-foreground">
-				<header className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-card px-3">
+				<header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-card px-2 md:gap-3 md:px-3">
 					<button
 						type="button"
 						className="rounded-sm p-1 text-muted-foreground hover:bg-accent md:hidden"
@@ -253,14 +255,17 @@ function AppShell() {
 							});
 						}}
 					>
-						<IconSearch className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+						<IconSearch className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground max-[360px]:hidden" />
 						<input
 							value={search}
 							onChange={(event) => setSearch(event.target.value)}
-							placeholder="Search orders, items, SKUs, stores…"
-							className="h-7 w-full rounded-sm border border-input bg-background pl-7 pr-12 font-mono text-xs outline-none placeholder:text-muted-foreground focus:border-ring"
+							aria-label="Search orders, items, SKUs, stores"
+							placeholder={
+								desktopSearch ? "Search orders, items, SKUs, stores…" : "Search"
+							}
+							className="h-7 w-full rounded-sm border border-input bg-background pl-7 pr-1 font-mono text-xs outline-none placeholder:text-muted-foreground focus:border-ring max-[360px]:pl-1 md:pr-12"
 						/>
-						<span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">
+						<span className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 md:block">
 							<Kbd>⌘K</Kbd>
 						</span>
 					</form>
